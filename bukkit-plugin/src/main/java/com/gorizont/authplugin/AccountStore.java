@@ -140,6 +140,12 @@ public final class AccountStore {
         return true;
     }
 
+    /** The nickname exactly as it was registered (case included), or null when there is no account. */
+    synchronized String registeredNickname(String nickname) {
+        Account account = accounts.get(key(nickname));
+        return account == null ? null : account.nickname;
+    }
+
     synchronized boolean exists(String nickname) {
         return accounts.containsKey(key(nickname));
     }

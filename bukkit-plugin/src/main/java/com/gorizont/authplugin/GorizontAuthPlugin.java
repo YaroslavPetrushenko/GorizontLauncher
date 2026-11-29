@@ -253,6 +253,17 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
             return;
         }
 
+        // In offline mode the UUID is computed from the nickname with its case: "Steve" and "steve" are two
+        // different players for the world, Towny and LuckPerms, although they share one account here.
+        String registered = accounts.registeredNickname(username);
+        if (registered != null && !registered.equals(username)) {
+            event.disallow(PlayerLoginEvent.Result.KICK_OTHER,
+                PREFIX + "§cВаш ник зарегистрирован как §e" + registered
+                    + "§c. Впишите его в лаунчере точно так же, с теми же большими и маленькими буквами.");
+            getLogger().warning("Refused " + username + " from " + ip + ": the account is registered as " + registered);
+            return;
+        }
+
         long locked = guard.lockRemainingMillis(ip);
         if (locked > 0) {
             event.disallow(PlayerLoginEvent.Result.KICK_OTHER,
