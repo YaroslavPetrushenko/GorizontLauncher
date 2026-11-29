@@ -15,3 +15,8 @@ modpack.zip
 .npm-cache/
 *.tsbuildinfo
 src-tauri/gen/
+# Server and build files kept outside the repository
+test-server/
+paper-server.jar
+gorizont-launcher.exe
+CON
