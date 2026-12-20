@@ -523,6 +523,40 @@ fn quarantine_unknown_mods(game_path: &Path) -> Vec<String> {
     moved
 }
 
+/// SHA-256 of the Xray_Ultimate resource pack that old pack releases (2.0.0 through 4.0.0) shipped.
+/// 4.1.0 removed it from modpack.zip, but the launcher never deleted files players already had, so it
+/// stayed in `resourcepacks`. That is a cheat, not a user mod: remove it by name (new/renamed copies)
+/// and by hash (a copy under an innocent name).
+const BLOCKED_RESOURCEPACK_SHA256: &str = "7c0cdb76b3fb4b3d61efaf40d9e460118263f1e8a161646f75cce30d775e90b8";
+const BLOCKED_RESOURCEPACK_SIZE: u64 = 1_610_899;
+
+fn is_blocked_resourcepack_name(name: &str) -> bool {
+    let name = name.to_lowercase();
+    ["xray", "x-ray", "x_ray", "x ray", "рентген"].iter().any(|marker| name.contains(marker))
+}
+
+/// Removes Xray resource packs left over from old modpack updates. Returns their names (for logs/tests).
+fn remove_blocked_resourcepacks(game_path: &Path) -> Vec<String> {
+    let dir = game_path.join("resourcepacks");
+    let Ok(entries) = fs::read_dir(&dir) else { return Vec::new() };
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_file = path.is_file();
+        let known_archive = is_file
+            && fs::metadata(&path).map(|m| m.len() == BLOCKED_RESOURCEPACK_SIZE).unwrap_or(false)
+            && fs::read(&path).map(|bytes| format!("{:x}", Sha256::digest(&bytes)) == BLOCKED_RESOURCEPACK_SHA256).unwrap_or(false);
+        if !is_blocked_resourcepack_name(&name) && !known_archive { continue; }
+        let result = if is_file { fs::remove_file(&path) } else { fs::remove_dir_all(&path) };
+        if result.is_ok() {
+            eprintln!("[PACK] removed blocked Xray resource pack: {name}");
+            removed.push(name);
+        }
+    }
+    removed
+}
+
 /// File names of the mods that belong to the modpack. They are not "user mods": no approval applies to them and
 /// the launcher does not list them.
 fn pack_mod_filenames(game_path: &Path) -> HashSet<String> {
@@ -1237,6 +1271,7 @@ let log_file = std::env::temp_dir().join("gorizont_launcher.log");
     log(&format!("local_modpack_path={:?}", effective_config.local_modpack_path));
     let target = expand_windows_path(&target_dir);
     log(&format!("target_dir expanded={:?}", target));
+    let _ = remove_blocked_resourcepacks(&target);
     let marker = target.join(".gorizont-installed.json");
     log(&format!("marker={:?}, exists={}", marker, marker.exists()));
     
@@ -1869,6 +1904,7 @@ async fn prepare_game_files(app: AppHandle, game_dir: String, version_override: 
     let override_opt: Option<VersionOverride> = version_override.as_deref().and_then(|s| serde_json::from_str(s).ok());
     let effective_config = resolve_effective_config(&config, &override_opt);
     let game_path = expand_windows_path(&game_dir);
+    let _ = remove_blocked_resourcepacks(&game_path);
     let _ = refresh_moderation().await;
     enforce_blocked_mods(&game_path);
     let loader = read_installed_loader(&game_path, &effective_config);
@@ -1895,6 +1931,7 @@ async fn launch_minecraft(app: AppHandle, username: String, ram_mb: u32, game_di
     let effective_config = resolve_effective_config(&config, &override_opt);
     let game_path = expand_windows_path(&game_dir);
     let version_id = pack_version_id(&game_path, &effective_config);
+    let _ = remove_blocked_resourcepacks(&game_path);
     eprintln!("[LAUNCH] game_path={:?}, version_id={}", game_path, version_id);
     let jar = launcher_jar.map(|p| expand_windows_path(&p)).unwrap_or_else(|| game_path.join("versions").join(&version_id).join(format!("{version_id}.jar")));
     eprintln!("[LAUNCH] jar path: {:?}, exists={}", jar, jar.exists());
@@ -4124,5 +4161,32 @@ mod server_auth_tests {
             let projects = modrinth_projects(&client, &["AANobbMI".to_string()]).await.unwrap();
             assert!(!installed_project(&projects["AANobbMI"], "x.jar", "1", true).title.is_empty());
         });
+    }
+
+    #[test]
+    fn xray_resourcepacks_left_by_old_packs_are_removed() {
+        let game = std::env::temp_dir().join(format!("gorizont-xray-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&game);
+        let packs = game.join("resourcepacks");
+        fs::create_dir_all(packs.join("Xray Pack")).unwrap();
+        fs::write(packs.join("Xray_Ultimate_26.X_v5.4.0.zip"), b"old cheat").unwrap();
+        fs::write(packs.join("Мой X-Ray 1.21.zip"), b"another cheat").unwrap();
+        fs::write(packs.join("Xray Pack/hack.json"), b"{}").unwrap();
+        fs::write(packs.join("HyperPunchy-v2.8.zip"), b"normal pack").unwrap();
+        fs::write(packs.join("Fluid & Foolish 1.0-hotfix.zip"), b"normal pack").unwrap();
+        fs::write(game.join("resourcepacks-not-a-pack.txt"), b"outside the folder").unwrap();
+
+        let removed = super::remove_blocked_resourcepacks(&game);
+
+        assert_eq!(removed.len(), 3, "removed: {removed:?}");
+        assert!(!packs.join("Xray_Ultimate_26.X_v5.4.0.zip").exists());
+        assert!(!packs.join("Мой X-Ray 1.21.zip").exists());
+        assert!(!packs.join("Xray Pack").exists());
+        assert!(packs.join("HyperPunchy-v2.8.zip").exists());
+        assert!(packs.join("Fluid & Foolish 1.0-hotfix.zip").exists());
+        assert!(game.join("resourcepacks-not-a-pack.txt").exists());
+        assert!(super::remove_blocked_resourcepacks(&game).is_empty(), "second pass finds nothing");
+        assert!(super::remove_blocked_resourcepacks(&game.join("missing")).is_empty(), "missing folder is fine");
+        let _ = fs::remove_dir_all(&game);
     }
 }
