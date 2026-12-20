@@ -34,7 +34,7 @@ export default function App() {
   const [status, setStatus] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [version, setVersion] = useState('1.4.9');
+  const [version, setVersion] = useState('1.4.10');
   const [memory, setMemory] = useState<SystemMemory | null>(null);
   const gameRunning = useRef(false);
   const busyRef = useRef(false);
@@ -131,8 +131,10 @@ export default function App() {
     setStatus(t('checkingUpdates'));
     try {
       // Opens the game session on the server for this launch, so the game does not ask for /login.
-      const session = await invoke<string>('refresh_server_session', { username: account.username, token: account.serverToken ?? null }).catch(() => 'unavailable');
+      const session = await invoke<string>('refresh_server_session', { username: account.username, token: account.serverToken ?? null }).catch(e => { console.error('Server session refresh failed', e); return 'unavailable'; });
       if (session === 'invalid' || session === 'no_token') { logout(); setAuthNotice(t('sessionExpired')); return; }
+      // Never start Minecraft without a confirmed server session: the game would join and ask for /login.
+      if (session !== 'ok') { setStatus(t('sessionUnavailable')); return; }
       if (!(await prepare())) return;
       setStatus(t('launching'));
       await invoke('launch_minecraft', { username: account.username, ramMb: effectiveRam(settings, memory), gameDir: settings.gameDir, accessToken: account.passHash });

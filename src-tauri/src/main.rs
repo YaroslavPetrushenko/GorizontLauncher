@@ -3190,7 +3190,7 @@ fn signed_headers(secret: &str, body: &str) -> (String, String) {
 }
 
 /// Signed request to the plugin API; returns the raw response text.
-async fn server_api_raw(path: &str, body: Option<String>) -> Result<String, String> {
+async fn server_api_raw_with_timeout(path: &str, body: Option<String>, timeout_secs: u64) -> Result<String, String> {
     let secret = server_hmac_secret().ok_or_else(|| {
         "Не задан GORIZONT_HMAC_SECRET — вход через сервер недоступен. Задайте тот же ключ, что в auth.hmacSecret плагина.".to_string()
     })?;
@@ -3198,7 +3198,7 @@ async fn server_api_raw(path: &str, body: Option<String>) -> Result<String, Stri
     let body_text = body.unwrap_or_default();
     let (signature, _nonce) = signed_headers(&secret, &body_text);
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| e.to_string())?;
     let response = if body_text.is_empty() {
@@ -3219,9 +3219,40 @@ async fn server_api_raw(path: &str, body: Option<String>) -> Result<String, Stri
     Ok(text)
 }
 
+async fn server_api_raw(path: &str, body: Option<String>) -> Result<String, String> {
+    server_api_raw_with_timeout(path, body, 15).await
+}
+
 async fn server_api_call(path: &str, body: Option<String>) -> Result<ServerAuthReply, String> {
     let text = server_api_raw(path, body).await?;
     serde_json::from_str::<ServerAuthReply>(&text).map_err(|e| format!("Некорректный ответ сервера: {e}"))
+}
+
+async fn server_api_call_with_timeout(path: &str, body: Option<String>, timeout_secs: u64) -> Result<ServerAuthReply, String> {
+    let text = server_api_raw_with_timeout(path, body, timeout_secs).await?;
+    serde_json::from_str::<ServerAuthReply>(&text).map_err(|e| format!("Некорректный ответ сервера: {e}"))
+}
+
+/// Calls the plugin API again after a transient failure (the hosting panel periodically answers 502).
+/// Only failures without a plugin reply are retried, so password mistakes and a rejected signature
+/// are reported immediately. Login and refresh are safe to repeat: the plugin simply issues/opens
+/// the session again, while a successful request returns at once.
+async fn server_api_call_retrying(path: &str, body: String, timeout_secs: u64, attempts: u32) -> Result<ServerAuthReply, String> {
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        match server_api_call_with_timeout(path, Some(body.clone()), timeout_secs).await {
+            Ok(reply) => return Ok(reply),
+            Err(e) => {
+                eprintln!("[AUTH] {path} attempt {}/{} failed: {e}", attempt + 1, attempts);
+                let permanent = e.contains("отклонил подпись") || e.contains("Не задан GORIZONT_HMAC_SECRET") || e.contains("не задан server_api_url");
+                last_error = e;
+                if permanent || attempt + 1 == attempts { break; }
+                let delay_ms = 200u64.saturating_mul(1u64 << attempt.min(3));
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        }
+    }
+    Err(last_error)
 }
 
 fn credentials_body(nickname: &str, password: &str) -> Result<String, String> {
@@ -3236,30 +3267,34 @@ fn credentials_body(nickname: &str, password: &str) -> Result<String, String> {
 #[tauri::command]
 async fn server_auth_register(nickname: String, password: String) -> Result<ServerAuthReply, String> {
     let body = credentials_body(&nickname, &password)?;
-    server_api_call("/auth/register", Some(body)).await
+    server_api_call_retrying("/auth/register", body, 5, 5).await
 }
 
 /// Log in on the game server (source of truth for accounts).
 #[tauri::command]
 async fn server_auth_login(nickname: String, password: String) -> Result<ServerAuthReply, String> {
     let body = credentials_body(&nickname, &password)?;
-    server_api_call("/auth/login", Some(body)).await
+    server_api_call_retrying("/auth/login", body, 5, 5).await
 }
 
 /// At every game start: shows the launcher token to the game server, which then lets this player in from the
 /// current address without /login. Returns "ok", "invalid" (the token is not accepted: sign in again),
-/// "no_token" (signed in with an older launcher: sign in again) or "unavailable" (server not reachable: play on).
+/// "no_token" (signed in with an older launcher: sign in again) or "unavailable" (the auth API did not answer).
+///
+/// The hosting panel sits in front of the plugin API and occasionally answers 502 or drops a request.
+/// A single failed request must not send the player into the game without a session: the server would
+/// then demand /login even though the launcher login was successful. A refresh is idempotent, so retry it.
 #[tauri::command]
 async fn refresh_server_session(username: String, token: Option<String>) -> Result<String, String> {
     let Some(token) = token.filter(|t| !t.trim().is_empty()) else { return Ok("no_token".into()) };
     let body = serde_json::to_string(&serde_json::json!({ "nickname": username, "token": token })).map_err(|e| e.to_string())?;
-    match server_api_call("/auth/refresh", Some(body)).await {
+    match server_api_call_retrying("/auth/refresh", body, 5, 6).await {
         Ok(reply) => Ok(match reply.status.as_str() {
             "ok" => "ok",
             "invalid_token" => "invalid",
             _ => "unavailable",
         }.to_string()),
-        Err(e) => { eprintln!("[AUTH] game session refresh unavailable: {e}"); Ok("unavailable".into()) }
+        Err(e) => { eprintln!("[AUTH] game session refresh unavailable after retries: {e}"); Ok("unavailable".into()) }
     }
 }
 
