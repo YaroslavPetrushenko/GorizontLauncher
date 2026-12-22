@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
-import { Settings as SettingsIcon, Play, Zap, Download, Loader2, Puzzle, FolderOpen } from 'lucide-react';
+import { Settings as SettingsIcon, Play, Zap, Download, Loader2, Puzzle, FolderOpen, AlertCircle } from 'lucide-react';
 import AuthScreen from './components/AuthScreen';
 import ProgressBar from './components/ProgressBar';
 import UpdateOverlay from './components/UpdateOverlay';
@@ -30,11 +30,12 @@ export default function App() {
   const [settings, setSettings] = useState<Settings>(() => { try { return { ...defaults, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') }; } catch { return defaults; } });
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [authNotice, setAuthNotice] = useState('');
+  const [offlineLaunch, setOfflineLaunch] = useState(false);
   const [launcherUpdate, setLauncherUpdate] = useState<LauncherUpdate | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [version, setVersion] = useState('1.4.11');
+  const [version, setVersion] = useState('1.4.12');
   const [memory, setMemory] = useState<SystemMemory | null>(null);
   const gameRunning = useRef(false);
   const busyRef = useRef(false);
@@ -103,7 +104,7 @@ export default function App() {
   }, [authChecked]);
 
   const persistSettings = (next: Settings) => { setSettings(next); try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(next)); } catch { /* ignore */ } };
-  const logout = () => { clearAccount(); clearAuth(); setAccount(null); setShowSettings(false); setStatus(null); };
+  const logout = () => { clearAccount(); clearAuth(); setAccount(null); setShowSettings(false); setStatus(null); setOfflineLaunch(false); };
 
   // Whoever asks while an update is running (Play, the periodic check) joins it instead of starting another.
   const preparing = useRef<Promise<boolean> | null>(null);
@@ -133,13 +134,17 @@ export default function App() {
       // Opens the game session on the server for this launch, so the game does not ask for /login.
       const session = await invoke<string>('refresh_server_session', { username: account.username, token: account.serverToken ?? null }).catch(e => { console.error('Server session refresh failed', e); return 'unavailable'; });
       if (session === 'invalid' || session === 'no_token') { logout(); setAuthNotice(t('sessionExpired')); return; }
-      // Never start Minecraft without a confirmed server session: the game would join and ask for /login.
-      if (session !== 'ok') { setStatus(t('sessionUnavailable')); return; }
+      // A transient 502 was already retried in the backend, so 'unavailable' means the game server or
+      // its auth plugin is really down. Minecraft must still start in that case (singleplayer, settings,
+      // mods): only the automatic server login is skipped. A token the server explicitly rejected is
+      // handled above and still requires the player to sign in again.
+      const offline = session !== 'ok';
       if (!(await prepare())) return;
       setStatus(t('launching'));
       await invoke('launch_minecraft', { username: account.username, ramMb: effectiveRam(settings, memory), gameDir: settings.gameDir, accessToken: account.passHash });
       invoke('link_ip_to_account', { username: account.username }).catch(() => undefined);
       gameRunning.current = true;
+      setOfflineLaunch(offline);
       setStatus(t('gameStarted'));
     } catch (e) { setStatus(String(e)); } finally { setBusy(false); }
   };
@@ -230,6 +235,7 @@ export default function App() {
               {busy ? t('loading') : t('play')}<span />
             </button>
             {(progress || status) && <ProgressBar percent={progress?.percent ?? 0} speed={progress?.speed} label={status ?? t('ready')} />}
+            {offlineLaunch && !busy && <div className="form-error launch-warning" role="status"><AlertCircle size={14} /> {t('sessionUnavailable')}</div>}
           </section>
         )}
 
