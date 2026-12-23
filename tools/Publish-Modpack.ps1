@@ -110,9 +110,24 @@ try {
   } else {
     Write-Host "Подпись выполняется в защищённом окружении modpack-release. Владелец репозитория должен подтвердить запуск в GitHub (Actions или письмо)."
   }
-  & gh run watch $runId --repo $Repo --exit-status --interval 5
-  if ($LASTEXITCODE -ne 0) {
-    throw "Workflow завершился с ошибкой: $runUrl . Временный источник $sourceTag оставлен для повторного запуска."
+  # gh run watch exits on the first transient GitHub API/network error, so poll with retries instead.
+  $finalStatus = $null
+  $finalConclusion = $null
+  for ($i = 0; $i -lt 720; $i++) {
+    $runJson = & gh run view $runId --repo $Repo --json status,conclusion 2>$null
+    if ($LASTEXITCODE -eq 0 -and $runJson) {
+      try {
+        $state = $runJson | ConvertFrom-Json
+        $finalStatus = [string]$state.status
+        $finalConclusion = [string]$state.conclusion
+      } catch { }
+      if ($finalStatus -eq 'completed') { break }
+      if ($i % 6 -eq 0) { Write-Host ("  Статус workflow: " + $finalStatus) }
+    }
+    Start-Sleep -Seconds 5
+  }
+  if ($finalStatus -ne 'completed' -or $finalConclusion -ne 'success') {
+    throw "Workflow завершился с ошибкой ($finalConclusion): $runUrl . Временный источник $sourceTag оставлен для повторного запуска."
   }
   $published = $true
   if ($DryRun) {

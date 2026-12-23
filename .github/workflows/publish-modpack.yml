@@ -109,11 +109,9 @@ jobs:
           path = Path(os.environ["RUNNER_TEMP"]) / "pack-signing.key"
           path.write_text(key + "\n", encoding="ascii")
           os.chmod(path, 0o600)
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              env.write(f"PACK_SIGNING_KEY_FILE={path}\n")
           PY
-          python tools/sign-modpack.py --zip work/out/modpack.zip --key "$PACK_SIGNING_KEY_FILE"
-          rm -f "$PACK_SIGNING_KEY_FILE"
+          python tools/sign-modpack.py --zip work/out/modpack.zip --key "$RUNNER_TEMP/pack-signing.key"
+          rm -f "$RUNNER_TEMP/pack-signing.key"
 
       - name: Verify signature and archive
         run: |
