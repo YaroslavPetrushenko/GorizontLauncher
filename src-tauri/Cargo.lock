@@ -475,7 +475,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a347dcabdae9c31b0825fd6a8bed285ec9c2acb89c47827126d52fa4f59cece3"
 dependencies = [
  "fnv",
- "uuid",
+ "uuid 1.29.2",
  "web-time",
 ]
 
@@ -853,6 +853,21 @@ dependencies = [
  "option-ext",
  "redox_users",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "discord-rich-presence"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52792f3c48f70b2f35735e1496e44debb0bf2d5bb2cbddf3bf1709507a6f53d7"
+dependencies = [
+ "log",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "serde_repr",
+ "thiserror 2.0.21",
+ "uuid 0.8.2",
 ]
 
 [[package]]
@@ -1497,12 +1512,13 @@ dependencies = [
 
 [[package]]
 name = "gorizont-launcher"
-version = "1.4.12"
+version = "1.4.13"
 dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
  "chrono",
+ "discord-rich-presence",
  "flate2",
  "futures-util",
  "http-body-util",
@@ -1522,7 +1538,7 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http 0.5.2",
- "uuid",
+ "uuid 1.29.2",
  "zip",
 ]
 
@@ -3575,7 +3591,7 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
- "uuid",
+ "uuid 1.29.2",
 ]
 
 [[package]]
@@ -4050,7 +4066,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
- "uuid",
+ "uuid 1.29.2",
  "webpki-roots 0.26.11",
 ]
 
@@ -4134,7 +4150,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
- "uuid",
+ "uuid 1.29.2",
  "whoami",
 ]
 
@@ -4175,7 +4191,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
- "uuid",
+ "uuid 1.29.2",
  "whoami",
 ]
 
@@ -4203,7 +4219,7 @@ dependencies = [
  "time",
  "tracing",
  "url",
- "uuid",
+ "uuid 1.29.2",
 ]
 
 [[package]]
@@ -4506,7 +4522,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "url",
- "uuid",
+ "uuid 1.29.2",
  "walkdir",
 ]
 
@@ -4581,7 +4597,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
- "uuid",
+ "uuid 1.29.2",
 ]
 
 [[package]]
@@ -4668,7 +4684,7 @@ dependencies = [
  "toml 1.2.1+spec-1.1.0",
  "url",
  "urlpattern",
- "uuid",
+ "uuid 1.29.2",
  "walkdir",
 ]
 
@@ -5146,6 +5162,15 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "uuid"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc5cf98d8186244414c848017f0e2676b3fcb46807f6668a97dfe67359a3c4b7"
+dependencies = [
+ "getrandom 0.2.17",
+]
 
 [[package]]
 name = "uuid"

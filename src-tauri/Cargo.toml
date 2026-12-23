@@ -1,6 +1,6 @@
 [package]
 name = "gorizont-launcher"
-version = "1.4.12"
+version = "1.4.13"
 edition = "2021"
 
 [build-dependencies]
@@ -13,6 +13,7 @@ tauri-plugin-sql = { version = "2", features = ["sqlite"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+discord-rich-presence = "1.2.0"
 zip = "2"
 flate2 = "1"
 tar = "0.4"

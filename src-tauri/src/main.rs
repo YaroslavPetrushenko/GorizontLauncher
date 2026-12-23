@@ -3,6 +3,7 @@
 mod auth;
 mod curseforge;
 mod db;
+mod discord_presence;
 mod http_server;
 mod servers;
 
@@ -2035,6 +2036,7 @@ async fn launch_minecraft(app: AppHandle, username: String, ram_mb: u32, game_di
         .spawn()
         .map_err(|e| format!("Не удалось запустить Java: {e}"))?;
     eprintln!("[LAUNCH] Java spawned successfully (pid={:?})", child.id());
+    discord_presence::set_game_running(true);
 
     // Hide the launcher while Minecraft is running and bring it back when the game exits.
     let window = app.get_webview_window("main");
@@ -2042,6 +2044,7 @@ async fn launch_minecraft(app: AppHandle, username: String, ram_mb: u32, game_di
     let log_path_clone = java_log_path.clone();
     std::thread::spawn(move || {
         let status = child.wait();
+        discord_presence::set_game_running(false);
         // Read the tail of the log for any JVM error messages.
         let tail = read_log_tail(&log_path_clone, 20);
         eprintln!("[LAUNCH] Minecraft exited: {:?}", status);
@@ -3688,6 +3691,9 @@ fn main() {
         .plugin(tauri_plugin_sql::Builder::new().build())
         .setup(|app| {
             let app_handle = app.handle().clone();
+            // Discord activity is best-effort and fully local: it never blocks startup or game launch.
+            let presence_server = launcher_config().map(|c| format!("{}:{}", c.server_address, c.server_port)).unwrap_or_default();
+            discord_presence::start(presence_server);
             tauri::async_runtime::block_on(async move {
                 let db_pool = init_db(&app_handle).await.expect("Failed to initialize database");
                 app.manage(db_pool.clone());
