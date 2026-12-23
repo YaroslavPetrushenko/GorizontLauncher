@@ -110,7 +110,7 @@ public final class AuthHttpServer {
             switch (result) {
                 case REGISTERED -> {
                     reply.addProperty("status", "registered");
-                    sessions.authorize(nickname, ip);
+                    sessions.authorizeLauncher(nickname, ip);
                     reply.addProperty("token", sessions.issueToken(nickname));
                 }
                 case ALREADY_EXISTS -> {
@@ -147,7 +147,7 @@ public final class AuthHttpServer {
                 case OK -> {
                     reply.addProperty("status", "ok");
                     guard.recordSuccess(ip);
-                    sessions.authorize(nickname, ip);
+                    sessions.authorizeLauncher(nickname, ip);
                     reply.addProperty("token", sessions.issueToken(nickname));
                 }
                 case INVALID_PASSWORD -> {
@@ -192,7 +192,7 @@ public final class AuthHttpServer {
             if (token == null || token.isBlank()) {
                 reply.addProperty("status", "invalid_token");
             } else if (sessions.verifyToken(nickname, token)) {
-                sessions.authorize(nickname, ip);
+                sessions.authorizeLauncher(nickname, ip);
                 reply.addProperty("status", "ok");
             } else {
                 guard.recordFailure(ip);

@@ -28,6 +28,9 @@ import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.scoreboard.Scoreboard;
+import org.bukkit.scoreboard.ScoreboardManager;
+import org.bukkit.scoreboard.Team;
 
 import java.io.File;
 import java.io.IOException;
@@ -59,6 +62,9 @@ import java.util.logging.Level;
 public class GorizontAuthPlugin extends JavaPlugin implements Listener {
 
     private static final String PREFIX = "§8[§bGorizont§8] §r";
+    /** Gold launcher badge shown only to other launcher players (tab list, overhead name and chat). */
+    private static final String LAUNCHER_PREFIX = "§6[Gorizont] §r";
+    private static final String LAUNCHER_TEAM = "gorizont";
 
     // Configuration
     private boolean enableAuth;
@@ -88,6 +94,8 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
     private AuthHttpServer httpServer;
 
     private final Set<String> authenticatedPlayers = ConcurrentHashMap.newKeySet();
+    /** Lower-case nicknames of online players whose current session was opened by the launcher token API. */
+    private final Set<String> launcherPlayers = ConcurrentHashMap.newKeySet();
 
     private ScheduledExecutorService scheduler;
 
@@ -129,6 +137,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
 
     @Override
     public void onDisable() {
+        restoreDefaultScoreboards();
         if (httpServer != null) {
             httpServer.stop();
             httpServer = null;
@@ -227,6 +236,67 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         return String.valueOf(Math.max(1, (millis + 59_999L) / 60_000L));
     }
 
+    private static String playerKey(String nickname) {
+        return nickname.toLowerCase(Locale.ROOT);
+    }
+
+    private boolean isLauncherPlayer(Player player) {
+        return player != null && launcherPlayers.contains(playerKey(player.getName()));
+    }
+
+    private Player onlinePlayer(String key) {
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (playerKey(player.getName()).equals(key)) return player;
+        }
+        return null;
+    }
+
+    /**
+     * Rebuilds the personal tab/nametag scoreboard of every launcher player. A team prefix exists only
+     * on the scoreboard sent to that viewer, so players without a launcher session never receive it.
+     * Scoreboard team prefixes are rendered by the Minecraft client both in the tab list and above
+     * the player's head.
+     */
+    private void refreshLauncherScoreboards() {
+        ScoreboardManager manager = Bukkit.getScoreboardManager();
+        if (manager == null) return;
+        List<Player> online = new ArrayList<>(Bukkit.getOnlinePlayers());
+        for (Player viewer : online) {
+            if (!isLauncherPlayer(viewer)) continue;
+            Scoreboard board = manager.getNewScoreboard();
+            Team team = board.registerNewTeam(LAUNCHER_TEAM);
+            team.setPrefix(LAUNCHER_PREFIX);
+            for (Player target : online) {
+                if (isLauncherPlayer(target)) team.addEntry(target.getName());
+            }
+            viewer.setScoreboard(board);
+        }
+    }
+
+    private void restoreDefaultScoreboards() {
+        ScoreboardManager manager = Bukkit.getScoreboardManager();
+        if (manager != null) {
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                if (!isLauncherPlayer(player)) continue;
+                player.setScoreboard(manager.getMainScoreboard());
+            }
+        }
+        launcherPlayers.clear();
+    }
+
+    /** The player is no longer shown with the launcher badge (logout, password change, account removal). */
+    private void removeLauncherMark(String nickname) {
+        if (nickname == null) return;
+        String key = playerKey(nickname);
+        if (!launcherPlayers.remove(key)) return;
+        Player player = onlinePlayer(key);
+        if (player != null) {
+            ScoreboardManager manager = Bukkit.getScoreboardManager();
+            if (manager != null) player.setScoreboard(manager.getMainScoreboard());
+        }
+        refreshLauncherScoreboards();
+    }
+
     // ==================== EVENTS ====================
 
     @EventHandler
@@ -291,6 +361,11 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
 
         if (sessions.isAuthorized(username, ipOf(player))) {
             authenticatedPlayers.add(key);
+            if (sessions.isLauncherAuthorized(username, ipOf(player))) {
+                launcherPlayers.add(key);
+                refreshLauncherScoreboards();
+                getLogger().info("Player " + username + " joined with the Gorizont Launcher badge");
+            }
             player.sendMessage(PREFIX + "§aВы вошли через Gorizont Launcher — авторизация пройдена.");
             return;
         }
@@ -308,7 +383,10 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
     public void onPlayerQuit(PlayerQuitEvent event) {
         // Failed attempts belong to the IP and are deliberately NOT cleared here: reconnecting must not
         // give a fresh set of guesses.
-        authenticatedPlayers.remove(event.getPlayer().getName().toLowerCase());
+        String nickname = event.getPlayer().getName();
+        String key = playerKey(nickname);
+        authenticatedPlayers.remove(key);
+        if (launcherPlayers.remove(key)) refreshLauncherScoreboards();
     }
 
     // ==================== LOGIN GATE ====================
@@ -398,6 +476,31 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
     @EventHandler
     public void onChat(AsyncPlayerChatEvent event) {
         if (needsLogin(event.getPlayer())) denyUntilLogin(event.getPlayer(), event);
+    }
+
+    /**
+     * Adds the gold launcher prefix to a marked sender's chat only for marked recipients. At MONITOR the
+     * message format is final; marked recipients are taken out of the normal broadcast (which still reaches
+     * everybody else and the console unchanged) and receive the decorated line instead.
+     */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onChatShowLauncherPrefix(AsyncPlayerChatEvent event) {
+        Player sender = event.getPlayer();
+        if (!isLauncherPlayer(sender)) return;
+        List<Player> launcherRecipients = new ArrayList<>();
+        for (Player recipient : new ArrayList<>(event.getRecipients())) {
+            if (isLauncherPlayer(recipient)) launcherRecipients.add(recipient);
+        }
+        if (launcherRecipients.isEmpty()) return;
+        String plain;
+        try {
+            plain = String.format(event.getFormat(), sender.getDisplayName(), event.getMessage());
+        } catch (RuntimeException e) {
+            plain = "<" + sender.getDisplayName() + "> " + event.getMessage();
+        }
+        event.getRecipients().removeAll(launcherRecipients);
+        String decorated = LAUNCHER_PREFIX + plain;
+        for (Player recipient : launcherRecipients) recipient.sendMessage(decorated);
     }
 
     @EventHandler
@@ -602,6 +705,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                         // Launchers that hold a token of the old password must sign in again.
                         sessions.revoke(username);
                         sessions.authorize(username, ip);
+                        removeLauncherMark(username);
                         player.sendMessage(PREFIX + "§aПароль изменён.");
                         getLogger().info("Player " + username + " changed the password");
                     }
@@ -622,6 +726,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
             String key = player.getName().toLowerCase();
             authenticatedPlayers.remove(key);
             sessions.forget(player.getName());
+            removeLauncherMark(key);
             player.sendMessage(PREFIX + "§aВы вышли из аккаунта. Используйте /login для повторного входа.");
             getLogger().info("Player " + player.getName() + " logged out");
             return true;
@@ -654,6 +759,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                     sender.sendMessage("  Accounts: " + accounts.size());
                     sender.sendMessage("  Launcher sessions: " + sessions.size() + (bindSessionToIp ? " (привязаны к IP)" : " (БЕЗ привязки к IP)"));
                     sender.sendMessage("  Authenticated players: " + authenticatedPlayers.size());
+                    sender.sendMessage("  Players with launcher badge: " + launcherPlayers.size() + " " + launcherPlayers);
                     sender.sendMessage("  Locked addresses: " + guard.lockedCount());
                     sender.sendMessage("  Moderators: " + moderators + ", blocked mods: " + moderation.blockedCount() + ", approved mods: " + moderation.approvedCount());
                     break;
@@ -676,6 +782,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                     boolean removed = accounts.remove(args[1]);
                     sessions.revoke(args[1]);
                     authenticatedPlayers.remove(args[1].toLowerCase());
+                    removeLauncherMark(args[1]);
                     sender.sendMessage(PREFIX + (removed ? "§aАккаунт " + args[1] + " удалён." : "§cАккаунта " + args[1] + " нет."));
                     getLogger().info(sender.getName() + " unregistered " + args[1] + " (" + (removed ? "removed" : "not found") + ")");
                     break;

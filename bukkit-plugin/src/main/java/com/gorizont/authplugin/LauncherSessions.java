@@ -32,7 +32,9 @@ public final class LauncherSessions {
     private static final class Session {
         final long until;
         final String ip;
-        Session(long until, String ip) { this.until = until; this.ip = ip == null ? "" : ip; }
+        /** True only when this session was opened by the launcher's signed token API, not by an in-game /login. */
+        final boolean launcher;
+        Session(long until, String ip, boolean launcher) { this.until = until; this.ip = ip == null ? "" : ip; this.launcher = launcher; }
     }
 
     /** A long-lived launcher token: only its SHA-256 is stored, the launcher keeps the token itself. */
@@ -68,11 +70,34 @@ public final class LauncherSessions {
         return nickname.toLowerCase(Locale.ROOT);
     }
 
-    /** Opens a session for the nickname, valid from the given address. */
+    /** Opens a session for the nickname from an in-game password login. It does not mark the player as a launcher user. */
     public void authorize(String nickname, String ip) {
         if (nickname == null || nickname.isBlank()) return;
-        sessions.put(key(nickname), new Session(System.currentTimeMillis() + sessionMillis, ip));
+        sessions.put(key(nickname), new Session(System.currentTimeMillis() + sessionMillis, ip, false));
         save();
+    }
+
+    /**
+     * Opens a session for the nickname from a signed launcher request (/auth/login, /auth/register or
+     * /auth/refresh with the token). Only these sessions grant the visible launcher prefix.
+     */
+    public void authorizeLauncher(String nickname, String ip) {
+        if (nickname == null || nickname.isBlank()) return;
+        sessions.put(key(nickname), new Session(System.currentTimeMillis() + sessionMillis, ip, true));
+        save();
+    }
+
+    private Session liveSession(String nickname, String ip) {
+        if (nickname == null || nickname.isBlank()) return null;
+        Session session = sessions.get(key(nickname));
+        if (session == null) return null;
+        if (session.until <= System.currentTimeMillis()) {
+            sessions.remove(key(nickname));
+            save();
+            return null;
+        }
+        if (bindToIp && ip != null && !ip.equals(session.ip)) return null;
+        return session;
     }
 
     /**
@@ -80,16 +105,13 @@ public final class LauncherSessions {
      * be the one the session was opened from. Pass {@code null} to ignore the address.
      */
     public boolean isAuthorized(String nickname, String ip) {
-        if (nickname == null || nickname.isBlank()) return false;
-        Session session = sessions.get(key(nickname));
-        if (session == null) return false;
-        if (session.until <= System.currentTimeMillis()) {
-            sessions.remove(key(nickname));
-            save();
-            return false;
-        }
-        if (bindToIp && ip != null && !ip.equals(session.ip)) return false;
-        return true;
+        return liveSession(nickname, ip) != null;
+    }
+
+    /** True only for a live session opened by the launcher's signed token API from the same address. */
+    public boolean isLauncherAuthorized(String nickname, String ip) {
+        Session session = liveSession(nickname, ip);
+        return session != null && session.launcher;
     }
 
     private static String sha256Hex(String text) {
@@ -167,7 +189,8 @@ public final class LauncherSessions {
                 JsonObject entry = entries.getAsJsonObject(nickname);
                 long until = entry.get("until").getAsLong();
                 String ip = entry.has("ip") ? entry.get("ip").getAsString() : "";
-                if (until > now) sessions.put(key(nickname), new Session(until, ip));
+                boolean launcher = entry.has("launcher") && entry.get("launcher").getAsBoolean();
+                if (until > now) sessions.put(key(nickname), new Session(until, ip, launcher));
             }
             JsonObject tokenEntries = root.has("tokens") ? root.getAsJsonObject("tokens") : new JsonObject();
             for (String nickname : tokenEntries.keySet()) {
@@ -190,6 +213,7 @@ public final class LauncherSessions {
                     JsonObject entry = new JsonObject();
                     entry.addProperty("until", session.until);
                     entry.addProperty("ip", session.ip);
+                    entry.addProperty("launcher", session.launcher);
                     entries.add(nickname, entry);
                 }
             });
@@ -203,7 +227,7 @@ public final class LauncherSessions {
                 }
             });
             JsonObject root = new JsonObject();
-            root.addProperty("schemaVersion", 3);
+            root.addProperty("schemaVersion", 4);
             root.add("sessions", entries);
             root.add("tokens", tokenEntries);
 
