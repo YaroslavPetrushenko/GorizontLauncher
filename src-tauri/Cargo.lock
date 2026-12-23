@@ -1512,7 +1512,7 @@ dependencies = [
 
 [[package]]
 name = "gorizont-launcher"
-version = "1.4.13"
+version = "1.4.14"
 dependencies = [
  "argon2",
  "axum",

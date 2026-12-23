@@ -35,10 +35,12 @@ export default function App() {
   const [status, setStatus] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [version, setVersion] = useState('1.4.13');
+  const [version, setVersion] = useState('1.4.14');
   const [memory, setMemory] = useState<SystemMemory | null>(null);
   const gameRunning = useRef(false);
   const busyRef = useRef(false);
+  // Latest handler for "Minecraft exited": refreshes the server session and checks updates immediately.
+  const afterGameExit = useRef<() => void>(() => undefined);
   const [authChecked, setAuthChecked] = useState(false);
   const [activeTab, setActiveTab] = useState<'main' | 'mods' | 'extra'>('main');
   busyRef.current = busy;
@@ -99,7 +101,15 @@ export default function App() {
     getVersion().then(setVersion).catch(() => undefined);
     invoke<LauncherUpdate | null>('check_launcher_update').then(update => { if (update) setLauncherUpdate(update); }).catch(() => undefined);
     const unlisten = listen<DownloadProgress>('download-progress', e => { setProgress(e.payload); setStatus(e.payload.stage); });
-    const unlistenExit = listen('minecraft-exited', () => { gameRunning.current = false; setBusy(false); setStatus(null); setProgress(null); });
+    const unlistenExit = listen('minecraft-exited', () => {
+      gameRunning.current = false;
+      setBusy(false);
+      setStatus(null);
+      setProgress(null);
+      // Do not wait for the next five-minute timer tick: while the game was running, periodic checks
+      // were skipped on purpose. As soon as the window is back, refresh auth and check updates.
+      window.setTimeout(() => afterGameExit.current(), 250);
+    });
     return () => { unlisten.then(f => f()); unlistenExit.then(f => f()); };
   }, [authChecked]);
 
@@ -163,6 +173,18 @@ export default function App() {
     const id = window.setInterval(() => periodicCheck.current(), 5 * 60 * 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  afterGameExit.current = () => {
+    if (gameRunning.current || busyRef.current) return;
+    // Renew the launcher session for the next launch right away. A failed background refresh never
+    // logs the player out; pressing Play performs its own retry and shows the proper message.
+    if (account) {
+      invoke<string>('refresh_server_session', { username: account.username, token: account.serverToken ?? null })
+        .then(result => { if (result !== 'ok') console.warn('Background server session refresh:', result); })
+        .catch(e => console.warn('Background server session refresh failed', e));
+    }
+    periodicCheck.current();
+  };
 
   // Check the modpack automatically once the launcher is opened with a saved profile.
   const startupChecked = useRef(false);
