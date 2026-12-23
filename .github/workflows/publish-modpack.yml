@@ -1,0 +1,171 @@
+name: Publish modpack
+
+# Normally started by tools/Publish-Modpack.ps1. Can also be started by hand in the Actions tab
+# after uploading a built archive named modpack-source.zip to a temporary prerelease.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Новая версия сборки без pack-, например 4.3.0'
+        required: true
+        type: string
+      source_release:
+        description: 'Тег временного prerelease с вложением modpack-source.zip'
+        required: true
+        type: string
+      notes:
+        description: 'Что изменилось — текст для описания релиза'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Только проверить и подписать, не публиковать релиз'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+run-name: Publish modpack ${{ inputs.version }}
+concurrency:
+  group: publish-modpack-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    # The signing key exists only as a secret of this environment. The owner approves every run,
+    # so another maintainer with repository access can prepare a build but cannot extract the key.
+    environment: modpack-release
+    steps:
+      - name: Checkout publishing tools
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install signature dependency
+        run: python -m pip install --disable-pip-version-check cryptography==50.0.2
+
+      - name: Validate version and download source archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          SOURCE_RELEASE: ${{ inputs.source_release }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must look like 4.3.0"
+            exit 1
+          fi
+          if ! [[ "$SOURCE_RELEASE" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::source_release must be a simple release tag"
+            exit 1
+          fi
+          if gh release view "pack-$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release pack-$VERSION already exists; published releases are immutable. Choose a higher version."
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/pack-$VERSION" >/dev/null 2>&1; then
+            echo "::error::Tag pack-$VERSION already exists. Choose a higher version."
+            exit 1
+          fi
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select(.tag_name | startswith("pack-"))][0].tag_name // ""')"
+          latest="${latest#pack-}"
+          latest="${latest:-0.0.0}"
+          if [ "$(printf '%s\n%s\n' "$latest" "$VERSION" | sort -V | tail -n1)" != "$VERSION" ] || [ "$latest" = "$VERSION" ]; then
+            echo "::error::Version $VERSION must be higher than the latest published pack version $latest"
+            exit 1
+          fi
+          mkdir -p work/source work/out
+          gh release download "$SOURCE_RELEASE" --repo "$GITHUB_REPOSITORY" --pattern "modpack-source.zip" --dir work/source
+          test -s work/source/modpack-source.zip
+          cp work/source/modpack-source.zip work/out/modpack.zip
+          echo "Latest published modpack: $latest -> new version: $VERSION"
+
+      - name: Validate archive and manifest
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python tools/validate-modpack.py --zip work/out/modpack.zip --version "$VERSION"
+
+      - name: Sign archive with the protected key
+        env:
+          PACK_SIGNING_KEY: ${{ secrets.PACK_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import base64, os
+          from pathlib import Path
+          key = os.environ.get("PACK_SIGNING_KEY", "").strip()
+          if not key:
+              raise SystemExit("PACK_SIGNING_KEY is not configured in the modpack-release environment")
+          raw = base64.b64decode(key)
+          if len(raw) != 32:
+              raise SystemExit("PACK_SIGNING_KEY is not a base64 Ed25519 private key")
+          path = Path(os.environ["RUNNER_TEMP"]) / "pack-signing.key"
+          path.write_text(key + "\n", encoding="ascii")
+          os.chmod(path, 0o600)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"PACK_SIGNING_KEY_FILE={path}\n")
+          PY
+          python tools/sign-modpack.py --zip work/out/modpack.zip --key "$PACK_SIGNING_KEY_FILE"
+          rm -f "$PACK_SIGNING_KEY_FILE"
+
+      - name: Verify signature and archive
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import base64, hashlib, json, zipfile
+          from pathlib import Path
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+          public_key = "a8m9ZliWQz/Ty2SCl4iE/boPMs+ovtc6tPefWxH5go4="
+          archive = Path("work/out/modpack.zip")
+          signature = base64.b64decode(Path("work/out/modpack.sig").read_text(encoding="ascii").strip())
+          digest = hashlib.sha256(archive.read_bytes()).digest()
+          Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key)).verify(signature, digest)
+          with zipfile.ZipFile(archive) as z:
+              manifest = json.loads(z.read("manifest.json"))
+          assert digest
+          print("Ed25519 signature matches the public key built into Gorizont Launcher.")
+          print("Archive SHA-256:", digest.hex())
+          print("Manifest version:", manifest["pack_version"])
+          PY
+
+      - name: Publish immutable release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NOTES//[[:space:]]/}" ]; then NOTES="Сборка $VERSION."; fi
+          printf '%s\n' "$NOTES" > work/out/release-notes.txt
+          gh release create "pack-$VERSION" work/out/modpack.zip work/out/modpack.sig \
+            --repo "$GITHUB_REPOSITORY" --target main --title "Сборка $VERSION" \
+            --notes-file work/out/release-notes.txt
+          gh release view "pack-$VERSION" --repo "$GITHUB_REPOSITORY" \
+            --json url,isDraft,assets --jq '.url + " draft=" + (.isDraft|tostring) + " assets=" + ([.assets[].name]|join(","))'
+
+      - name: Summary
+        if: ${{ always() }}
+        env:
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          {
+            echo "### Modpack $VERSION"
+            if [ "${{ job.status }}" = "success" ]; then
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "Dry run passed: archive validated and signed with the production key. No release was created."
+              else
+                echo "Published: https://github.com/$GITHUB_REPOSITORY/releases/tag/pack-$VERSION"
+              fi
+            else
+              echo "Job finished with status: ${{ job.status }}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
