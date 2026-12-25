@@ -179,8 +179,12 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         hmacSecret = config.getString("auth.hmacSecret", "");
         signatureMaxSkewSeconds = config.getInt("auth.signatureMaxSkewSeconds", 60);
         rateLimitPerMinute = config.getInt("auth.rateLimitPerMinute", 10);
-        passwordMinLength = Math.max(1, config.getInt("auth.passwordMinLength", 4));
-        maxLoginAttempts = config.getInt("auth.maxLoginAttempts", 5);
+        // Existing installations may have saved the old weak defaults (4 characters / more attempts).
+        // Security floor: at least 8 characters and never more than 5 attempts before an IP lockout.
+        passwordMinLength = Math.max(8, config.getInt("auth.passwordMinLength", 8));
+        maxLoginAttempts = Math.min(5, Math.max(1, config.getInt("auth.maxLoginAttempts", 5)));
+        config.set("auth.passwordMinLength", passwordMinLength);
+        config.set("auth.maxLoginAttempts", maxLoginAttempts);
         lockoutDurationMinutes = config.getLong("auth.lockoutDurationMinutes", 15);
         maxLockoutMinutes = config.getLong("auth.maxLockoutMinutes", 1440);
         launcherSessionMinutes = config.getLong("auth.launcherSessionMinutes", 720);
@@ -194,7 +198,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         config.options().copyDefaults(true);
         saveConfig();
 
-        guard = new BruteForceGuard(maxLoginAttempts, lockoutDurationMinutes, maxLockoutMinutes);
+        guard = new BruteForceGuard(maxLoginAttempts, lockoutDurationMinutes, maxLockoutMinutes, getDataFolder().toPath().resolve("bruteforce.json"));
         if (sessions != null) sessions.setBindToIp(bindSessionToIp);
     }
 
@@ -209,7 +213,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         config.set("auth.hmacSecret", "");
         config.set("auth.signatureMaxSkewSeconds", 60);
         config.set("auth.rateLimitPerMinute", 10);
-        config.set("auth.passwordMinLength", 4);
+        config.set("auth.passwordMinLength", 8);
         config.set("auth.maxLoginAttempts", 5);
         config.set("auth.lockoutDurationMinutes", 15);
         config.set("auth.maxLockoutMinutes", 1440);
@@ -567,14 +571,16 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         }
     }
 
-    /** Applies a wrong password: counts it for the IP and kicks when the address becomes locked. */
-    private void failedPassword(Player player, String ip) {
-        boolean locked = guard.recordFailure(ip);
+    /**
+     * Shows the result of a failed password check. The failure has ALREADY been reserved and recorded in the
+     * async worker (guard.tryAcquire before BCrypt, guard.recordFailure immediately after it), so logging out at
+     * this point cannot avoid the counter and concurrent commands cannot exceed the limit.
+     */
+    private void failedPassword(Player player, String ip, boolean locked) {
         if (locked) {
             player.kickPlayer(PREFIX + "§cСлишком много неудачных попыток. Попробуйте через " + minutesLeft(guard.lockRemainingMillis(ip)) + " мин.");
-            getLogger().warning("Address " + ip + " locked out after wrong passwords (last nickname " + player.getName() + ")");
         } else {
-            player.sendMessage(PREFIX + "§cНеверный пароль. Осталось попыток: " + guard.attemptsLeft(ip));
+            player.sendMessage(PREFIX + "§cНеверный логин или пароль. Осталось попыток: " + guard.attemptsLeft(ip));
         }
     }
 
@@ -594,28 +600,40 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                 player.sendMessage(PREFIX + "§aВы уже авторизованы!");
                 return true;
             }
-            long locked = guard.lockRemainingMillis(ip);
-            if (locked > 0) {
-                player.sendMessage(PREFIX + "§cСлишком много неудачных попыток. Попробуйте через " + minutesLeft(locked) + " мин.");
+            if (!guard.tryAcquire(ip)) {
+                player.sendMessage(PREFIX + "§cСлишком много неудачных попыток. Попробуйте через " + minutesLeft(guard.lockRemainingMillis(ip)) + " мин.");
                 return true;
             }
             final String password = args[0];
             final AccountStore.LoginResult[] result = new AccountStore.LoginResult[1];
-            async(() -> result[0] = accounts.login(username, password), () -> {
+            final boolean[] lockedAfter = new boolean[1];
+            async(() -> {
+                AccountStore.LoginResult checked;
+                try {
+                    checked = accounts.login(username, password);
+                } catch (RuntimeException e) {
+                    getLogger().severe("Login check failed for " + username + ": " + e.getMessage());
+                    checked = AccountStore.LoginResult.ERROR;
+                }
+                result[0] = checked;
+                if (checked == AccountStore.LoginResult.OK) {
+                    guard.recordSuccess(ip);
+                } else if (checked == AccountStore.LoginResult.INVALID_PASSWORD || checked == AccountStore.LoginResult.NOT_FOUND || checked == AccountStore.LoginResult.INVALID_INPUT) {
+                    lockedAfter[0] = guard.recordFailure(ip);
+                    if (lockedAfter[0]) getLogger().warning("Address " + ip + " locked out after wrong passwords (last nickname " + username + ")");
+                } else {
+                    guard.cancelAttempt(ip);
+                }
+            }, () -> {
                 if (!stillOnline(player)) return;
                 switch (result[0]) {
                     case OK -> {
-                        guard.recordSuccess(ip);
                         authenticatedPlayers.add(key);
                         if (rememberIngameLogin) sessions.authorize(username, ip);
                         player.sendMessage(PREFIX + "§aВход выполнен успешно! Добро пожаловать, " + username);
                         getLogger().info("Player " + username + " logged in with the in-game password");
                     }
-                    case NOT_FOUND -> {
-                        guard.recordFailure(ip);
-                        player.sendMessage(PREFIX + "§cАккаунт не найден. Создайте его: §e/register <пароль> <пароль>");
-                    }
-                    case INVALID_PASSWORD, INVALID_INPUT -> failedPassword(player, ip);
+                    case INVALID_PASSWORD, NOT_FOUND, INVALID_INPUT -> failedPassword(player, ip, lockedAfter[0]);
                     default -> player.sendMessage(PREFIX + "§cОшибка сервера, попробуйте позже.");
                 }
             });
@@ -648,9 +666,35 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                 player.sendMessage(PREFIX + "§cПароль должен быть не короче " + passwordMinLength + " символов");
                 return true;
             }
+            if (!guard.tryAcquire(ip)) {
+                player.sendMessage(PREFIX + "§cСлишком много неудачных попыток. Попробуйте через " + minutesLeft(guard.lockRemainingMillis(ip)) + " мин.");
+                return true;
+            }
             final AccountStore.RegisterResult[] result = new AccountStore.RegisterResult[1];
-            async(() -> result[0] = accounts.register(username, password), () -> {
+            final boolean[] lockedAfter = new boolean[1];
+            async(() -> {
+                AccountStore.RegisterResult registered;
+                try {
+                    registered = accounts.register(username, password);
+                } catch (RuntimeException e) {
+                    getLogger().severe("Registration failed for " + username + ": " + e.getMessage());
+                    registered = AccountStore.RegisterResult.ERROR;
+                }
+                result[0] = registered;
+                switch (registered) {
+                    case REGISTERED -> guard.recordSuccess(ip);
+                    case ALREADY_EXISTS -> {
+                        lockedAfter[0] = guard.recordFailure(ip);
+                        if (lockedAfter[0]) getLogger().warning("Address " + ip + " locked out after registration attempts (last nickname " + username + ")");
+                    }
+                    default -> guard.cancelAttempt(ip);
+                }
+            }, () -> {
                 if (!stillOnline(player)) return;
+                if (lockedAfter[0]) {
+                    player.kickPlayer(PREFIX + "§cСлишком много неудачных попыток. Попробуйте через " + minutesLeft(guard.lockRemainingMillis(ip)) + " мин.");
+                    return;
+                }
                 switch (result[0]) {
                     case REGISTERED -> {
                         authenticatedPlayers.add(key);
@@ -686,19 +730,36 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                 return true;
             }
             final String ip = ipOf(player);
-            long locked = guard.lockRemainingMillis(ip);
-            if (locked > 0) {
-                player.sendMessage(PREFIX + "§cСлишком много неудачных попыток. Попробуйте через " + minutesLeft(locked) + " мин.");
-                return true;
-            }
             if (args[1].length() < passwordMinLength) {
                 player.sendMessage(PREFIX + "§cНовый пароль должен быть не короче " + passwordMinLength + " символов");
+                return true;
+            }
+            if (!guard.tryAcquire(ip)) {
+                player.sendMessage(PREFIX + "§cСлишком много неудачных попыток. Попробуйте через " + minutesLeft(guard.lockRemainingMillis(ip)) + " мин.");
                 return true;
             }
             final String oldPassword = args[0];
             final String newPassword = args[1];
             final AccountStore.LoginResult[] result = new AccountStore.LoginResult[1];
-            async(() -> result[0] = accounts.changePassword(username, oldPassword, newPassword), () -> {
+            final boolean[] lockedAfter = new boolean[1];
+            async(() -> {
+                AccountStore.LoginResult changed;
+                try {
+                    changed = accounts.changePassword(username, oldPassword, newPassword);
+                } catch (RuntimeException e) {
+                    getLogger().severe("Password change failed for " + username + ": " + e.getMessage());
+                    changed = AccountStore.LoginResult.ERROR;
+                }
+                result[0] = changed;
+                if (changed == AccountStore.LoginResult.OK) {
+                    guard.recordSuccess(ip);
+                } else if (changed == AccountStore.LoginResult.INVALID_PASSWORD || changed == AccountStore.LoginResult.NOT_FOUND || changed == AccountStore.LoginResult.INVALID_INPUT) {
+                    lockedAfter[0] = guard.recordFailure(ip);
+                    if (lockedAfter[0]) getLogger().warning("Address " + ip + " locked out after wrong passwords (last nickname " + username + ")");
+                } else {
+                    guard.cancelAttempt(ip);
+                }
+            }, () -> {
                 if (!stillOnline(player)) return;
                 switch (result[0]) {
                     case OK -> {
@@ -709,8 +770,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                         player.sendMessage(PREFIX + "§aПароль изменён.");
                         getLogger().info("Player " + username + " changed the password");
                     }
-                    case INVALID_PASSWORD -> failedPassword(player, ip);
-                    case NOT_FOUND -> player.sendMessage(PREFIX + "§cУ этого ника нет аккаунта на сервере (вход был через лаунчер). Создайте пароль: §e/register");
+                    case INVALID_PASSWORD, NOT_FOUND, INVALID_INPUT -> failedPassword(player, ip, lockedAfter[0]);
                     default -> player.sendMessage(PREFIX + "§cОшибка сервера, попробуйте позже.");
                 }
             });
@@ -741,7 +801,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                 return true;
             }
             if (args.length < 1) {
-                sender.sendMessage(PREFIX + "§e/gorizontauth <reload|status|unlock <ip|игрок>|unregister <игрок>>");
+                    sender.sendMessage(PREFIX + "§e/gorizontauth <reload|status|unlock <ip|игрок>|revoke <игрок>|unregister <игрок>>");
                 return true;
             }
             switch (args[0].toLowerCase()) {
@@ -783,12 +843,30 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                     sessions.revoke(args[1]);
                     authenticatedPlayers.remove(args[1].toLowerCase());
                     removeLauncherMark(args[1]);
+                    Player online = onlinePlayer(playerKey(args[1]));
+                    if (online != null) online.kickPlayer(PREFIX + "§cАккаунт удалён администратором.");
                     sender.sendMessage(PREFIX + (removed ? "§aАккаунт " + args[1] + " удалён." : "§cАккаунта " + args[1] + " нет."));
                     getLogger().info(sender.getName() + " unregistered " + args[1] + " (" + (removed ? "removed" : "not found") + ")");
                     break;
                 }
+                case "revoke": {
+                    if (args.length < 2) {
+                        sender.sendMessage(PREFIX + "§cИспользование: /gorizontauth revoke <игрок>");
+                        return true;
+                    }
+                    String target = args[1];
+                    String targetKey = playerKey(target);
+                    sessions.revoke(target);
+                    authenticatedPlayers.remove(targetKey);
+                    Player online = onlinePlayer(targetKey);
+                    removeLauncherMark(targetKey);
+                    if (online != null) online.kickPlayer(PREFIX + "§cСессия отозвана администратором. Войдите заново.");
+                    sender.sendMessage(PREFIX + "§aСессии и токены игрока " + target + " отозваны.");
+                    getLogger().warning("SECURITY: " + sender.getName() + " revoked launcher sessions/tokens of " + target + " and kicked the online player");
+                    break;
+                }
                 default:
-                    sender.sendMessage(PREFIX + "§cНеизвестная подкоманда. Доступные: reload, status, unlock, unregister");
+                    sender.sendMessage(PREFIX + "§cНеизвестная подкоманда. Доступные: reload, status, unlock, revoke, unregister");
             }
             return true;
         }
@@ -796,9 +874,9 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         @Override
         public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
             if (args.length == 1) {
-                return Arrays.asList("reload", "status", "unlock", "unregister");
+                return Arrays.asList("reload", "status", "unlock", "revoke", "unregister");
             }
-            if (args.length == 2 && (args[0].equalsIgnoreCase("unlock") || args[0].equalsIgnoreCase("unregister"))) {
+            if (args.length == 2 && (args[0].equalsIgnoreCase("unlock") || args[0].equalsIgnoreCase("revoke") || args[0].equalsIgnoreCase("unregister"))) {
                 return new ArrayList<>(Bukkit.getOnlinePlayers().stream().map(Player::getName).toList());
             }
             return Collections.emptyList();

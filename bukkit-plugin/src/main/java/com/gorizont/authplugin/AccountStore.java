@@ -45,6 +45,8 @@ public final class AccountStore {
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
     private final Map<String, Account> accounts = new LinkedHashMap<>();
     private final int passwordMinLength;
+    /** BCrypt only uses the first 72 bytes; accepting longer passwords would silently truncate them. */
+    private static final int MAX_PASSWORD_BYTES = 72;
 
     public AccountStore(File dataFolder, int passwordMinLength, Logger logger) {
         this.logger = logger;
@@ -67,7 +69,8 @@ public final class AccountStore {
     }
 
     public synchronized RegisterResult register(String nickname, String password) {
-        if (!validNickname(nickname) || password == null || password.length() < passwordMinLength) {
+        if (!validNickname(nickname) || password == null || password.length() < passwordMinLength
+                || password.getBytes(StandardCharsets.UTF_8).length > MAX_PASSWORD_BYTES) {
             return RegisterResult.INVALID_INPUT;
         }
         String key = key(nickname);
@@ -109,7 +112,8 @@ public final class AccountStore {
 
     /** Changes the password after checking the old one. Returns OK, INVALID_PASSWORD, NOT_FOUND, INVALID_INPUT or ERROR. */
     public synchronized LoginResult changePassword(String nickname, String oldPassword, String newPassword) {
-        if (newPassword == null || newPassword.length() < passwordMinLength) return LoginResult.INVALID_INPUT;
+        if (newPassword == null || newPassword.length() < passwordMinLength
+                || newPassword.getBytes(StandardCharsets.UTF_8).length > MAX_PASSWORD_BYTES) return LoginResult.INVALID_INPUT;
         LoginResult check = login(nickname, oldPassword);
         if (check != LoginResult.OK) return check;
         Account account = accounts.get(key(nickname));

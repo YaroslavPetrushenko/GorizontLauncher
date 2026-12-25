@@ -35,6 +35,7 @@ public final class AuthHttpServer {
 
     private static final String SIGNATURE_HEADER = "X-Gorizont-Signature";
     private static final long NONCE_TTL_MS = 5 * 60 * 1000L;
+    private static final int MAX_BODY_BYTES = 16 * 1024;
 
     private final Logger logger;
     private final BruteForceGuard guard;
@@ -102,6 +103,8 @@ public final class AuthHttpServer {
 
     private void handleRegister(HttpExchange exchange) throws IOException {
         withSignedJson(exchange, (body, ip) -> {
+            long lockedMillis = guard.lockRemainingMillis(ip);
+            if (lockedMillis > 0) return lockedReply(lockedMillis);
             JsonObject json = body;
             String nickname = stringField(json, "nickname");
             String password = stringField(json, "password");
@@ -134,14 +137,20 @@ public final class AuthHttpServer {
         withSignedJson(exchange, (body, ip) -> {
             String nickname = stringField(body, "nickname");
             String password = stringField(body, "password");
-            long lockedMillis = guard.lockRemainingMillis(ip);
-            if (lockedMillis > 0) {
-                JsonObject lockedReply = new JsonObject();
-                lockedReply.addProperty("status", "locked");
-                lockedReply.addProperty("error", "Слишком много неудачных попыток. Повторите через " + Math.max(1, lockedMillis / 60_000L) + " мин.");
-                return lockedReply;
+            // Reserve the attempt ATOMICALLY before the slow BCrypt check. Without this, concurrent requests
+            // all see "not locked" and can guess far more than five passwords before any failure is recorded.
+            if (!guard.tryAcquire(ip)) return lockedReply(guard.lockRemainingMillis(ip));
+            AccountStore.LoginResult result;
+            try {
+                result = accounts.login(nickname, password);
+            } catch (RuntimeException e) {
+                guard.cancelAttempt(ip);
+                logger.severe("Login check failed: " + e.getMessage());
+                JsonObject reply = new JsonObject();
+                reply.addProperty("status", "error");
+                reply.addProperty("error", "Внутренняя ошибка сервера");
+                return reply;
             }
-            AccountStore.LoginResult result = accounts.login(nickname, password);
             JsonObject reply = new JsonObject();
             switch (result) {
                 case OK -> {
@@ -151,20 +160,28 @@ public final class AuthHttpServer {
                     reply.addProperty("token", sessions.issueToken(nickname));
                 }
                 case INVALID_PASSWORD -> {
-                    guard.recordFailure(ip);
+                    if (guard.recordFailure(ip)) {
+                        logger.warning("Auth API address locked out after wrong passwords (last nickname " + nickname + ")");
+                        return lockedReply(guard.lockRemainingMillis(ip));
+                    }
                     reply.addProperty("status", "invalid_password");
                     reply.addProperty("error", "Неверный пароль");
                 }
                 case NOT_FOUND -> {
-                    guard.recordFailure(ip);
+                    if (guard.recordFailure(ip)) {
+                        logger.warning("Auth API address locked out after guesses for unknown nickname " + nickname);
+                        return lockedReply(guard.lockRemainingMillis(ip));
+                    }
                     reply.addProperty("status", "not_found");
                     reply.addProperty("error", "Пользователь не найден");
                 }
                 case INVALID_INPUT -> {
+                    guard.cancelAttempt(ip);
                     reply.addProperty("status", "invalid_input");
                     reply.addProperty("error", "Некорректный ник или пароль");
                 }
                 case ERROR -> {
+                    guard.cancelAttempt(ip);
                     reply.addProperty("status", "error");
                     reply.addProperty("error", "Внутренняя ошибка сервера");
                 }
@@ -183,19 +200,17 @@ public final class AuthHttpServer {
             String nickname = stringField(body, "nickname");
             String token = stringField(body, "token");
             JsonObject reply = new JsonObject();
-            long lockedMillis = guard.lockRemainingMillis(ip);
-            if (lockedMillis > 0) {
-                reply.addProperty("status", "locked");
-                reply.addProperty("error", "Слишком много неудачных попыток. Повторите через " + Math.max(1, lockedMillis / 60_000L) + " мин.");
-                return reply;
-            }
             if (token == null || token.isBlank()) {
                 reply.addProperty("status", "invalid_token");
-            } else if (sessions.verifyToken(nickname, token)) {
+                return reply;
+            }
+            if (!guard.tryAcquire(ip)) return lockedReply(guard.lockRemainingMillis(ip));
+            if (sessions.verifyToken(nickname, token)) {
+                guard.recordSuccess(ip);
                 sessions.authorizeLauncher(nickname, ip);
                 reply.addProperty("status", "ok");
             } else {
-                guard.recordFailure(ip);
+                if (guard.recordFailure(ip)) return lockedReply(guard.lockRemainingMillis(ip));
                 reply.addProperty("status", "invalid_token");
             }
             return reply;
@@ -264,12 +279,7 @@ public final class AuthHttpServer {
             String key = stringField(body, "key");
             String title = stringField(body, "title");
 
-            long lockedMillis = guard.lockRemainingMillis(ip);
-            if (lockedMillis > 0) {
-                reply.addProperty("status", "locked");
-                reply.addProperty("error", "Слишком много неудачных попыток. Повторите через " + Math.max(1, lockedMillis / 60_000L) + " мин.");
-                return reply;
-            }
+            if (!guard.tryAcquire(ip)) return lockedReply(guard.lockRemainingMillis(ip));
             if (!moderators.contains(nickname.toLowerCase(Locale.ROOT))) {
                 guard.recordFailure(ip);
                 reply.addProperty("status", "forbidden");
@@ -279,11 +289,19 @@ public final class AuthHttpServer {
             }
             AccountStore.LoginResult login = accounts.login(nickname, password);
             if (login != AccountStore.LoginResult.OK) {
-                guard.recordFailure(ip);
-                reply.addProperty("status", login == AccountStore.LoginResult.ERROR ? "error" : "invalid_password");
-                reply.addProperty("error", "Неверный пароль модератора");
+                if (login == AccountStore.LoginResult.ERROR) {
+                    guard.cancelAttempt(ip);
+                    reply.addProperty("status", "error");
+                    reply.addProperty("error", "Внутренняя ошибка сервера");
+                } else {
+                    boolean locked = guard.recordFailure(ip);
+                    if (locked) logger.warning("Auth API address locked out after wrong moderator password (" + nickname + ")");
+                    reply.addProperty("status", locked ? "locked" : "invalid_password");
+                    reply.addProperty("error", locked ? "Слишком много неудачных попыток. Повторите через " + Math.max(1, guard.lockRemainingMillis(ip) / 60_000L) + " мин." : "Неверный пароль модератора");
+                }
                 return reply;
             }
+            guard.recordSuccess(ip);
             if (!moderation.apply(action, key, title)) {
                 reply.addProperty("status", "invalid_input");
                 reply.addProperty("error", "Некорректное действие или идентификатор");
@@ -318,6 +336,10 @@ public final class AuthHttpServer {
                 return;
             }
             String bodyText = readBody(exchange);
+            if (bodyText == null) {
+                respond(exchange, 413, "{\"status\":\"error\",\"error\":\"Слишком большой запрос\"}");
+                return;
+            }
             if (!verifySignature(exchange, bodyText)) {
                 respond(exchange, 401, "{\"status\":\"error\",\"error\":\"Неверная подпись запроса\"}");
                 return;
@@ -337,16 +359,29 @@ public final class AuthHttpServer {
         }
     }
 
+    /** Reads at most 16 KiB. An unauthenticated huge body must not be able to exhaust server memory. */
     private static String readBody(HttpExchange exchange) throws IOException {
         try (InputStream input = exchange.getRequestBody()) {
-            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+            byte[] bytes = input.readNBytes(MAX_BODY_BYTES + 1);
+            if (bytes.length > MAX_BODY_BYTES) return null;
+            return new String(bytes, StandardCharsets.UTF_8);
         }
+    }
+
+    private static JsonObject lockedReply(long lockedMillis) {
+        JsonObject reply = new JsonObject();
+        reply.addProperty("status", "locked");
+        reply.addProperty("error", "Слишком много неудачных попыток. Повторите через " + Math.max(1, lockedMillis / 60_000L) + " мин.");
+        return reply;
     }
 
     /** Simple per-IP sliding window: rateLimitPerMinute requests per 60 seconds. */
     private boolean allowRequest(String ip) {
+        String key = BruteForceGuard.addressKey(ip);
         long now = System.currentTimeMillis();
-        long[] window = ipWindows.computeIfAbsent(ip, key -> new long[]{now, 0});
+        // Drop stale counters now and then so a stream of distinct IPv6 addresses cannot grow this map forever.
+        if (ipWindows.size() > 4096 && (now & 0xff) == 0) ipWindows.entrySet().removeIf(e -> now - e.getValue()[0] >= 60_000L);
+        long[] window = ipWindows.computeIfAbsent(key, k -> new long[]{now, 0});
         synchronized (window) {
             if (now - window[0] >= 60_000L) {
                 window[0] = now;
@@ -390,14 +425,15 @@ public final class AuthHttpServer {
         if (Math.abs(now - requestTime) > maxSkewSeconds) return false;
 
         long nowMs = System.currentTimeMillis();
-        usedNonces.values().removeIf(seen -> nowMs - seen > NONCE_TTL_MS);
-        if (usedNonces.putIfAbsent(nonce, nowMs) != null) return false;
-
         String canonical = requestTime + "\n" + nonce + "\n" + body;
         String expected = hmacHex(canonical);
-        return expected != null && MessageDigest.isEqual(
+        boolean valid = expected != null && MessageDigest.isEqual(
             expected.getBytes(StandardCharsets.UTF_8),
             signature.toLowerCase(java.util.Locale.ROOT).getBytes(StandardCharsets.UTF_8));
+        if (!valid) return false;
+        // Remember a nonce only after a valid signature: unsigned requests must not be able to fill this map.
+        usedNonces.values().removeIf(seen -> nowMs - seen > NONCE_TTL_MS);
+        return usedNonces.putIfAbsent(nonce, nowMs) == null;
     }
 
     private String hmacHex(String data) {
