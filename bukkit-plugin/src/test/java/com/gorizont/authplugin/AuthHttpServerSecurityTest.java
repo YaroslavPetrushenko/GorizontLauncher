@@ -117,4 +117,52 @@ class AuthHttpServerSecurityTest {
             server.stop();
         }
     }
+
+    @Test
+    void parallelRegistrationsCannotCreateSeveralAccountsOrBypassTheLimit(@TempDir Path dir) throws Exception {
+        Logger logger = Logger.getLogger("auth-security-test");
+        AccountStore accounts = new AccountStore(dir.toFile(), 8, logger);
+        LauncherSessions sessions = new LauncherSessions(dir.toFile(), 720, true, logger);
+        ModerationStore moderation = new ModerationStore(dir.toFile(), logger);
+        BruteForceGuard guard = new BruteForceGuard(5, 15, 1440, dir.resolve("bruteforce.json"));
+        int port;
+        try (ServerSocket socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
+        AuthHttpServer server = new AuthHttpServer(logger, accounts, SECRET, 60, 1000, sessions, 8, guard, moderation, Set.of());
+        server.startPlainForTests("127.0.0.1", port);
+        try {
+            HttpClient client = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(5)).build();
+            List<CompletableFuture<HttpResponse<String>>> futures = new ArrayList<>();
+            for (int i = 0; i < 24; i++) {
+                String body = "{\"nickname\":\"RaceUser\",\"password\":\"different-password-" + i + "\",\"device_fp\":\"gorizont-launcher\"}";
+                HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/auth/register"))
+                        .header("Content-Type", "application/json").header("X-Gorizont-Signature", signature(body))
+                        .POST(HttpRequest.BodyPublishers.ofString(body)).timeout(java.time.Duration.ofSeconds(30)).build();
+                futures.add(client.sendAsync(request, HttpResponse.BodyHandlers.ofString()));
+            }
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).get(40, TimeUnit.SECONDS);
+            int registered = 0, exists = 0, locked = 0;
+            for (CompletableFuture<HttpResponse<String>> future : futures) {
+                HttpResponse<String> response = future.get();
+                assertEquals(200, response.statusCode());
+                String status = JsonParser.parseString(response.body()).getAsJsonObject().get("status").getAsString();
+                switch (status) {
+                    case "registered" -> registered++;
+                    case "already_exists" -> exists++;
+                    case "locked" -> locked++;
+                    default -> throw new AssertionError("unexpected response: " + response.body());
+                }
+            }
+            assertEquals(1, registered, "only one concurrent registration may create the account");
+            assertEquals(4, exists, "only four duplicate probes are answered before the fifth locks the IP");
+            assertEquals(19, locked);
+            assertTrue(guard.lockRemainingMillis("127.0.0.1") > 0);
+            int acceptedPasswords = 0;
+            for (int i = 0; i < 24; i++) {
+                if (accounts.login("RaceUser", "different-password-" + i) == AccountStore.LoginResult.OK) acceptedPasswords++;
+            }
+            assertEquals(1, acceptedPasswords, "the account has exactly one of the competing passwords");
+        } finally {
+            server.stop();
+        }
+    }
 }

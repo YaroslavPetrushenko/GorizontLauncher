@@ -143,28 +143,46 @@ public final class AuthHttpServer {
 
     private void handleRegister(HttpExchange exchange) throws IOException {
         withSignedJson(exchange, (body, ip) -> {
-            long lockedMillis = guard.lockRemainingMillis(ip);
-            if (lockedMillis > 0) return lockedReply(lockedMillis);
+            // Registration also runs BCrypt and must reserve its slot before hashing. Otherwise a flood
+            // of parallel sign-ups can exhaust the CPU or probe existing nicknames without any limit.
+            if (!guard.tryAcquire(ip)) return lockedReply(guard.lockRemainingMillis(ip));
             JsonObject json = body;
             String nickname = stringField(json, "nickname");
             String password = stringField(json, "password");
-            AccountStore.RegisterResult result = accounts.register(nickname, password);
+            AccountStore.RegisterResult result;
+            try {
+                result = accounts.register(nickname, password);
+            } catch (RuntimeException e) {
+                guard.cancelAttempt(ip);
+                logger.severe("Registration check failed: " + e.getMessage());
+                JsonObject error = new JsonObject();
+                error.addProperty("status", "error");
+                error.addProperty("error", "Внутренняя ошибка сервера");
+                return error;
+            }
             JsonObject reply = new JsonObject();
             switch (result) {
                 case REGISTERED -> {
+                    guard.recordSuccess(ip);
                     reply.addProperty("status", "registered");
                     sessions.authorizeLauncher(nickname, ip);
                     reply.addProperty("token", sessions.issueToken(nickname));
                 }
                 case ALREADY_EXISTS -> {
+                    if (guard.recordFailure(ip)) {
+                        logger.warning("Auth API address locked out after registration attempts (nickname " + nickname + ")");
+                        return lockedReply(guard.lockRemainingMillis(ip));
+                    }
                     reply.addProperty("status", "already_exists");
                     reply.addProperty("error", "Ник уже зарегистрирован");
                 }
                 case INVALID_INPUT -> {
+                    guard.cancelAttempt(ip);
                     reply.addProperty("status", "invalid_input");
                     reply.addProperty("error", "Ник 3-16 символов (латиница, цифры, _), пароль не короче " + passwordMinLength + " символов");
                 }
                 case ERROR -> {
+                    guard.cancelAttempt(ip);
                     reply.addProperty("status", "error");
                     reply.addProperty("error", "Внутренняя ошибка сервера");
                 }
