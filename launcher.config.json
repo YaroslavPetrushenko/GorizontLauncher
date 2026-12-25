@@ -10,5 +10,6 @@
   "server_port": 20054,
   "extra_mods_catalog_url": "",
   "extra_mods_catalog_asset": "extra-mods.json",
+  "server_api_url": "https://mc.gorizont.fun:22754",
   "launcher_api_port": 22754
 }

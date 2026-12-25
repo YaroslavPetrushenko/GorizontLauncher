@@ -50,7 +50,7 @@ class AuthHttpServerSecurityTest {
         int port;
         try (ServerSocket socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
         AuthHttpServer server = new AuthHttpServer(logger, accounts, SECRET, 60, 1000, sessions, 8, guard, moderation, Set.of("Victim"));
-        server.start("127.0.0.1", port);
+        server.startPlainForTests("127.0.0.1", port);
         try {
             HttpClient client = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(5)).build();
             List<CompletableFuture<HttpResponse<String>>> futures = new ArrayList<>();
@@ -104,7 +104,7 @@ class AuthHttpServerSecurityTest {
         int port;
         try (ServerSocket socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
         AuthHttpServer server = new AuthHttpServer(logger, accounts, SECRET, 60, 1000, sessions, 8, guard, moderation, Set.of());
-        server.start("127.0.0.1", port);
+        server.startPlainForTests("127.0.0.1", port);
         try {
             String huge = "{\"nickname\":\"Victim\",\"password\":\"" + "x".repeat(20_000) + "\"}";
             HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/auth/login"))

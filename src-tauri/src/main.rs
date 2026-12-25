@@ -257,7 +257,7 @@ struct LauncherConfig {
     server_api_url: String,
 }
 
-fn default_server_api_url() -> String { "http://mc.gorizont.fun:22754".to_string() }
+fn default_server_api_url() -> String { "https://mc.gorizont.fun:22754".to_string() }
 
 fn default_launcher_api_port() -> u16 { 22754 }
 
@@ -3205,7 +3205,25 @@ fn server_api_base() -> Result<String, String> {
     let config = launcher_config()?;
     let base = config.server_api_url.trim().trim_end_matches('/').to_string();
     if base.is_empty() { return Err("В launcher.config.json не задан server_api_url".into()); }
+    if !base.starts_with("https://") { return Err("Авторизация разрешена только по HTTPS: server_api_url должен начинаться с https://".into()); }
     Ok(base)
+}
+
+/// Public certificate of the Gorizont auth API. The private key exists only on the game server in
+/// `auth-tls.p12`; it is never put into the launcher or this repository. Pinning this self-signed
+/// certificate makes the launcher trust only our plugin and encrypts passwords and session tokens on the wire.
+const AUTH_SERVER_CERT_DER: &[u8] = include_bytes!("../certs/gorizont-auth.der");
+
+fn auth_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let certificate = reqwest::Certificate::from_der(AUTH_SERVER_CERT_DER).map_err(|e| format!("Некорректный сертификат сервера авторизации: {e}"))?;
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .https_only(true)
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(certificate)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -3237,10 +3255,7 @@ async fn server_api_raw_with_timeout(path: &str, body: Option<String>, timeout_s
     let base = server_api_base()?;
     let body_text = body.unwrap_or_default();
     let (signature, _nonce) = signed_headers(&secret, &body_text);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = auth_http_client(timeout_secs)?;
     let response = if body_text.is_empty() {
         client.get(format!("{base}{path}")).header("X-Gorizont-Signature", &signature)
     } else {
@@ -3345,7 +3360,7 @@ async fn server_auth_check_player(nickname: String) -> Result<serde_json::Value,
     let base = server_api_base()?;
     let path = format!("/auth/check-player?nickname={}", urlencoding_encode(&nickname));
     let (signature, _nonce) = signed_headers(&secret, "");
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
+    let client = auth_http_client(15)?;
     let response = client.get(format!("{base}{path}")).header("X-Gorizont-Signature", &signature).send().await
         .map_err(|e| format!("Сервер авторизации недоступен: {e}"))?;
     let text = response.text().await.map_err(|e| e.to_string())?;

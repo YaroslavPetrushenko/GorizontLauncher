@@ -8,6 +8,7 @@ target/
 !.env.example
 *.log
 modpack.zip
+*.p12
 
 # Local tooling / generated files
 .cheburnexus/

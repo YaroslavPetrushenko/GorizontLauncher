@@ -71,6 +71,8 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
     private String apiHost;
     private int apiPort;
     private String hmacSecret;
+    private String tlsKeyStore;
+    private String tlsKeyPassword;
     private int signatureMaxSkewSeconds;
     private int rateLimitPerMinute;
     private int passwordMinLength;
@@ -152,12 +154,12 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
     private void startApi() {
         try {
             httpServer = new AuthHttpServer(getLogger(), accounts, hmacSecret, signatureMaxSkewSeconds, rateLimitPerMinute, sessions, passwordMinLength, guard, moderation, moderators);
-            httpServer.start(apiHost, apiPort);
+            httpServer.start(apiHost, apiPort, getDataFolder().toPath().resolve(tlsKeyStore).normalize(), tlsKeyPassword);
             if (!httpServer.isSigningConfigured()) {
                 getLogger().warning("auth.hmacSecret is empty — every launcher request will be rejected until it matches the launcher key");
             }
         } catch (IOException e) {
-            getLogger().log(Level.SEVERE, "Failed to start the auth API on " + apiHost + ":" + apiPort, e);
+            getLogger().log(Level.SEVERE, "Failed to start the HTTPS auth API on " + apiHost + ":" + apiPort + ". Проверьте auth.tlsKeyStore/auth.tlsKeyPassword и файл авторизации.", e);
             httpServer = null;
         }
     }
@@ -171,12 +173,16 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         config.addDefault("auth.rememberIngameLogin", true);
         config.addDefault("auth.blockSameNameTakeover", true);
         config.addDefault("auth.hidePasswordsInLog", true);
+        config.addDefault("auth.tlsKeyStore", "auth-tls.p12");
+        config.addDefault("auth.tlsKeyPassword", "");
         config.addDefault("auth.moderators", List.of("OgonickYT"));
 
         enableAuth = config.getBoolean("auth.enableAuth", true);
         apiHost = config.getString("auth.apiHost", "0.0.0.0");
         apiPort = config.getInt("auth.apiPort", 22754);
         hmacSecret = config.getString("auth.hmacSecret", "");
+        tlsKeyStore = config.getString("auth.tlsKeyStore", "auth-tls.p12");
+        tlsKeyPassword = config.getString("auth.tlsKeyPassword", "");
         signatureMaxSkewSeconds = config.getInt("auth.signatureMaxSkewSeconds", 60);
         rateLimitPerMinute = config.getInt("auth.rateLimitPerMinute", 10);
         // Existing installations may have saved the old weak defaults (4 characters / more attempts).
@@ -211,6 +217,8 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         config.set("auth.apiHost", "0.0.0.0");
         config.set("auth.apiPort", 22754);
         config.set("auth.hmacSecret", "");
+        config.set("auth.tlsKeyStore", "auth-tls.p12");
+        config.set("auth.tlsKeyPassword", "");
         config.set("auth.signatureMaxSkewSeconds", 60);
         config.set("auth.rateLimitPerMinute", 10);
         config.set("auth.passwordMinLength", 8);

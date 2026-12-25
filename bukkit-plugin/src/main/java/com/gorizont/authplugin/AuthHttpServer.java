@@ -4,14 +4,23 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -73,19 +82,50 @@ public final class AuthHttpServer {
         return !hmacSecret.isEmpty();
     }
 
-    public void start(String host, int port) throws IOException {
-        server = HttpServer.create(new InetSocketAddress(host, port), 0);
+    /**
+     * Starts the API over TLS. Passwords and launcher tokens must never travel over plain HTTP.
+     * The PKCS12 private key is stored only in the plugin data folder on the server; the launcher
+     * has only the public certificate pinned in its executable.
+     */
+    public void start(String host, int port, Path keyStoreFile, String keyStorePassword) throws IOException {
+        if (keyStorePassword == null || keyStorePassword.isEmpty()) {
+            throw new IOException("Не задан auth.tlsKeyPassword для TLS-ключа " + keyStoreFile);
+        }
+        try (InputStream input = Files.newInputStream(keyStoreFile)) {
+            KeyStore keyStore = KeyStore.getInstance("PKCS12");
+            keyStore.load(input, keyStorePassword.toCharArray());
+            KeyManagerFactory managers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            managers.init(keyStore, keyStorePassword.toCharArray());
+            SSLContext tls = SSLContext.getInstance("TLS");
+            tls.init(managers.getKeyManagers(), null, new SecureRandom());
+            HttpsServer https = HttpsServer.create(new InetSocketAddress(host, port), 0);
+            https.setHttpsConfigurator(new HttpsConfigurator(tls));
+            configure(https);
+            server = https;
+        } catch (GeneralSecurityException e) {
+            throw new IOException("Не удалось загрузить TLS-ключ " + keyStoreFile + ": " + e.getMessage(), e);
+        }
+        logger.info("Auth API listening on https://" + host + ":" + port + " (TLS; certificate pinned in launcher)");
+    }
+
+    /** Plain HTTP is intentionally available only to the local automated tests. Production uses {@link #start}. */
+    void startPlainForTests(String host, int port) throws IOException {
+        HttpServer plain = HttpServer.create(new InetSocketAddress(host, port), 0);
+        configure(plain);
+        server = plain;
+    }
+
+    private void configure(HttpServer http) {
         executor = Executors.newFixedThreadPool(4);
-        server.setExecutor(executor);
-        server.createContext("/health", exchange -> respond(exchange, 200, "{\"status\":\"ok\"}"));
-        server.createContext("/auth/register", this::handleRegister);
-        server.createContext("/auth/login", this::handleLogin);
-        server.createContext("/auth/refresh", this::handleRefresh);
-        server.createContext("/auth/check-player", this::handleCheckPlayer);
-        server.createContext("/mods/moderation", this::handleModerationList);
-        server.createContext("/mods/moderate", this::handleModerate);
-        server.start();
-        logger.info("Auth API listening on " + host + ":" + port);
+        http.setExecutor(executor);
+        http.createContext("/health", exchange -> respond(exchange, 200, "{\"status\":\"ok\"}"));
+        http.createContext("/auth/register", this::handleRegister);
+        http.createContext("/auth/login", this::handleLogin);
+        http.createContext("/auth/refresh", this::handleRefresh);
+        http.createContext("/auth/check-player", this::handleCheckPlayer);
+        http.createContext("/mods/moderation", this::handleModerationList);
+        http.createContext("/mods/moderate", this::handleModerate);
+        http.start();
     }
 
     public void stop() {
