@@ -5,6 +5,7 @@
 - Репозиторий и релизы: <https://github.com/YaroslavPetrushenko/GorizontLauncher>
 - Публикация сборок: [docs/MODPACK.md](docs/MODPACK.md)
 - Безопасность и реакция на взлом: [docs/SECURITY.md](docs/SECURITY.md)
+- Настройка сервера и протокол проверки безопасности: [docs/SERVER-SETUP.md](docs/SERVER-SETUP.md)
 
 ## Возможности
 
@@ -197,6 +198,7 @@ mvn -f bukkit-plugin\pom.xml test                          # 10 тестов п�
 | `.github/workflows/` | `build.yml` (релизы лаунчера), `publish-modpack.yml` (защищённая подпись сборок), `ci.yml` |
 | `docs/MODPACK.md` | Подробная инструкция по публикации сборок для владельца и сопровождающих |
 | `docs/SECURITY.md` | Модель безопасности, установка HTTPS-плагина, действия при взломе, ограничения |
+| `docs/SERVER-SETUP.md` | Пошаговая настройка сервера, проверка API/логов и полный отчёт о безопасности |
 | `modpack-manifest.example.json` | Пример `manifest.json` |
 
 Каталоги `test-server/`, `dist/`, `target/`, `node_modules/` — локальные/сборочные и не коммитятся. Приватные
