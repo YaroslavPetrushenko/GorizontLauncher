@@ -3085,9 +3085,9 @@ fn server_api_base() -> Result<String, String> {
     Ok(base)
 }
 
-/// Public certificate of the Gorizont auth API. The private key exists only on the game server in
-/// `auth-tls.p12`; it is never put into the launcher or this repository. Pinning this self-signed
-/// certificate makes the launcher trust only our plugin and encrypts passwords and session tokens on the wire.
+/// Public G2 root CA of the Gorizont auth API. The private root key was discarded after signing the server
+/// leaf; the server leaf key and its password exist only on the game server. Pinning this root makes the
+/// launcher trust only certificates issued under G2 and encrypts passwords and session tokens on the wire.
 const AUTH_SERVER_CERT_DER: &[u8] = include_bytes!("../certs/gorizont-auth.der");
 
 fn auth_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -3839,7 +3839,7 @@ mod server_auth_tests {
             {"name":"Gorizont-Launcher_Windows_9.9.8_x64-setup.exe.sig","browser_download_url":"https://example.invalid/app.exe.sig","size":88}
           ]}
         ]"#;
-        let updates = launcher_updates_from_feed(signed, "2.0.0").unwrap();
+        let updates = launcher_updates_from_feed(signed, "2.0.1").unwrap();
         #[cfg(target_os = "windows")]
         {
             assert_eq!(updates.len(), 1);
@@ -3847,7 +3847,7 @@ mod server_auth_tests {
             assert!(updates[0].signature_url.ends_with(".exe.sig"));
             assert_eq!(updates[0].size, 123);
             let unsigned = signed.replace("Gorizont-Launcher_Windows_9.9.8_x64-setup.exe.sig", "unrelated");
-            assert!(launcher_updates_from_feed(&unsigned, "2.0.0").is_err(), "an unsigned installer must not be offered");
+            assert!(launcher_updates_from_feed(&unsigned, "2.0.1").is_err(), "an unsigned installer must not be offered");
         }
         assert!(launcher_updates_from_feed(signed, "999.0.0").unwrap().is_empty());
     }
