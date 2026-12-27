@@ -19,6 +19,11 @@ Gorizont Auth Root CA G2** после компрометации старого 
 только `auth-tls.p12` и `auth.tlsKeyPassword`, а игрокам установить лаунчер `2.0.1`. Лаунчер `2.0.1` также не входит
 на сервер с плагином `2.0.1` и младше: там ещё требовался встроенный HMAC.
 
+Публичный релиз [launcher-v2.0.1](https://github.com/YaroslavPetrushenko/GorizontLauncher/releases/tag/launcher-v2.0.1)
+содержит Windows NSIS/MSI и Linux AppImage/deb с подписями `.sig`. Сборки macOS в него не вошли: оба job GitHub оставались
+в очереди runner'ов и были отменены после ручной подписи готовых Windows/Linux-файлов. Для macOS безопасного обновления
+на G2 пока нет; не подменяйте проверку сертификата старым лаунчером.
+
 ## Что уже есть
 
 ### Лаунчер
