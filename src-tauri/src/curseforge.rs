@@ -15,10 +15,11 @@ const MODS_CLASS: u32 = 6;
 const NEOFORGE: u32 = 6;
 pub const PREFIX: &str = "cf-";
 
-/// The key is built into the launcher from the repository secret; the environment variable wins for local tests.
+/// Optional developer key for local experiments only. Official builds do not receive a CurseForge key:
+/// a key shipped in a public client can be extracted. Without an external trusted API proxy the
+/// CurseForge search stays disabled; Modrinth does not need a client secret.
 fn api_key() -> Option<String> {
     std::env::var("CURSEFORGE_API_KEY").ok()
-        .or_else(|| option_env!("CURSEFORGE_API_KEY").map(str::to_string))
         .map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty())
 }

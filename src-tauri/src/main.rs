@@ -1,38 +1,49 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod auth;
 mod curseforge;
-mod db;
 mod discord_presence;
-mod http_server;
 mod servers;
+mod session_store;
 
-use auth::{AuthResponse, LoginRequest, RegisterRequest, RefreshRequest, LogoutRequest, ForgotPasswordRequest, DbPool};
-use db::init_db;
 use futures_util::StreamExt;
-use http_server::start_http_server;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::{HashMap, HashSet}, env, fs, io::{self, Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use zip::ZipArchive;
+use session_store::{SessionInfo, SessionVault, StoredSession};
 
 /// Public key (Ed25519, base64) that signs every modpack release. The private key never leaves the build owner's machine.
 const PACK_PUBLIC_KEY_B64: &str = "a8m9ZliWQz/Ty2SCl4iE/boPMs+ovtc6tPefWxH5go4=";
 
+/// Public key (Ed25519, base64) that signs launcher installers. The private key exists only in the
+/// protected `launcher-release` GitHub environment and on the owner's machine; it is never in the app.
+const LAUNCHER_PUBLIC_KEY_B64: &str = "BPTEZgXwF6AHRAkJfwESVwBibXV55+RUsGlj/ZuqGU0=";
+
+fn verify_ed25519_digest_signature(public_key_b64: &str, digest: &[u8], signature_b64: &str, label: &str) -> Result<(), String> {
+    use base64::Engine;
+    let public = base64::engine::general_purpose::STANDARD.decode(public_key_b64).map_err(|e| e.to_string())?;
+    let signature = base64::engine::general_purpose::STANDARD.decode(signature_b64.trim()).map_err(|_| format!("Некорректная подпись: {label}"))?;
+    if signature.len() != 64 { return Err(format!("Некорректная длина подписи: {label}")); }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &public)
+        .verify(digest, &signature)
+        .map_err(|_| format!("Подпись не совпадает: {label} изменён или подписан не владельцем ключа"))
+}
+
 /// Checks modpack.sig: an Ed25519 signature over the SHA-256 digest of the modpack.zip bytes.
 fn verify_modpack_signature(zip_bytes: &[u8], signature_b64: &str) -> Result<(), String> {
-    use base64::Engine;
-    let public = base64::engine::general_purpose::STANDARD.decode(PACK_PUBLIC_KEY_B64).map_err(|e| e.to_string())?;
-    let signature = base64::engine::general_purpose::STANDARD.decode(signature_b64.trim()).map_err(|_| "Некорректная подпись сборки".to_string())?;
     let digest = Sha256::digest(zip_bytes);
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &public)
-        .verify(&digest, &signature)
-        .map_err(|_| "Подпись сборки не совпадает: архив изменён или подписан не автором сборки".to_string())
+    verify_ed25519_digest_signature(PACK_PUBLIC_KEY_B64, &digest, signature_b64, "сборки")
+}
+
+/// Checks the signature of a launcher installer over the SHA-256 of its exact bytes. It is verified
+/// before the installer is written under an executable name or started.
+fn verify_launcher_signature(bytes: &[u8], signature_b64: &str) -> Result<(), String> {
+    let digest = Sha256::digest(bytes);
+    verify_ed25519_digest_signature(LAUNCHER_PUBLIC_KEY_B64, &digest, signature_b64, "обновления лаунчера")
 }
 
 /// Java 21 for this system: Oracle JDK 21.0.12.1 for the player's own system and processor (Windows x64,
@@ -82,38 +93,6 @@ fn extract_java_archive(archive_path: &Path, target: &Path) -> Result<(), String
         archive.set_preserve_permissions(true);
         archive.unpack(target).map_err(|e| format!("Архив Java повреждён: {e}"))
     }
-}
-
-/// Account currently signed in inside the launcher.
-/// The Bukkit plugin asks the launcher over HTTP whether a joining player is
-/// signed in here, so players from our launcher never need /login.
-#[derive(Clone, Debug)]
-pub struct ActiveAccount {
-    pub nickname: String,
-    pub user_id: String,
-    pub expires_at: i64,
-}
-
-pub type ActiveAccountState = Arc<RwLock<Option<ActiveAccount>>>;
-
-/// Remember the signed-in account (decoded from the freshly issued access token).
-fn remember_active_account(active: &ActiveAccountState, response: &AuthResponse) {
-    match auth::decode_token(&response.access_token) {
-        Ok(claims) if claims.typ == "access" => {
-            let mut guard = active.write().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(ActiveAccount { nickname: claims.nickname, user_id: claims.sub, expires_at: claims.exp });
-        }
-        Ok(_) => eprintln!("[AUTH] Issued token is not an access token, active account not set"),
-        Err(e) => eprintln!("[AUTH] Could not decode access token: {e}"),
-    }
-}
-
-fn webhook_url() -> String {
-    env::var("WEBHOOK_URL").unwrap_or_default()
-}
-
-fn webhook_token() -> String {
-    env::var("WEBHOOK_TOKEN").unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -249,17 +228,12 @@ struct LauncherConfig {
     /// Release asset name that holds the additional mods catalog.
     #[serde(default)]
     extra_mods_catalog_asset: Option<String>,
-    /// Port of the local HTTP API the Bukkit plugin talks to.
-    #[serde(default = "default_launcher_api_port")]
-    launcher_api_port: u16,
     /// Base URL of the server auth API (the Bukkit plugin listens there).
     #[serde(default = "default_server_api_url")]
     server_api_url: String,
 }
 
 fn default_server_api_url() -> String { "https://mc.gorizont.fun:22754".to_string() }
-
-fn default_launcher_api_port() -> u16 { 22754 }
 
 fn resolve_effective_config(config: &LauncherConfig, override_opt: &Option<VersionOverride>) -> LauncherConfig {
     match override_opt {
@@ -945,7 +919,8 @@ fn compute_file_sha256(path: &Path) -> Result<String, String> {
 #[derive(Clone, Serialize)] struct DownloadProgress { downloaded: u64, total: Option<u64>, percent: f32, stage: String, /** bytes per second, 0 when unknown or when the numbers are not bytes */ speed: u64 }
 #[derive(Deserialize)] struct Release { tag_name: String, #[serde(default)] draft: bool, assets: Vec<Asset> }
 #[derive(Deserialize)] struct Asset { name: String, browser_download_url: String }
-#[derive(Clone, Serialize)] struct LauncherUpdate { version: String, url: String, size: u64 }
+#[derive(Clone, Serialize)] struct LauncherUpdate { version: String, size: u64 }
+#[derive(Clone, Debug)] struct LauncherRelease { version: String, size: u64, url: String, signature_url: String }
 
 fn validate_manifest(manifest: &PackManifest, config: &LauncherConfig) -> Result<(), String> {
     if manifest.schema_version != 1 { return Err(format!("Неподдерживаемая версия manifest.json: {}", manifest.schema_version)); }
@@ -1141,29 +1116,89 @@ fn update_asset_matches(name: &str) -> bool {
     else { lower.ends_with(".appimage") && arch_ok(&["aarch64", "arm64"], &["amd64", "x86_64"]) }
 }
 
-#[tauri::command]
-async fn check_launcher_update() -> Result<Option<LauncherUpdate>, String> {
+/// Newer published launcher releases whose installer has a detached `<installer>.sig` asset.
+fn launcher_updates_from_feed(feed: &str, current: &str) -> Result<Vec<LauncherRelease>, String> {
+    let releases: Vec<serde_json::Value> = serde_json::from_str(feed).map_err(|e| e.to_string())?;
+    let mut updates = Vec::new();
+    for release in releases {
+        if release.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) { continue; }
+        let tag = release.get("tag_name").and_then(|v| v.as_str()).unwrap_or_default();
+        let Some(version) = tag.strip_prefix("launcher-v") else { continue; };
+        if !version_newer(version, current) { continue; }
+        let Some(assets) = release.get("assets").and_then(|v| v.as_array()) else { continue; };
+        let asset_url = |name: &str| assets.iter().find(|a| a.get("name").and_then(|v| v.as_str()) == Some(name))
+            .and_then(|a| a.get("browser_download_url")).and_then(|v| v.as_str()).map(str::to_string);
+        let Some(asset) = assets.iter().find(|a| a.get("name").and_then(|v| v.as_str()).map(update_asset_matches).unwrap_or(false)) else { continue; };
+        let Some(asset_name) = asset.get("name").and_then(|v| v.as_str()) else { continue; };
+        let Some(url) = asset_url(asset_name) else { continue; };
+        // Never offer an update without its detached signature. The public key is built into the launcher.
+        let Some(signature_url) = asset_url(&format!("{asset_name}.sig")) else {
+            return Err(format!("Релиз лаунчера {version} не подписан: установка обновления недоступна"));
+        };
+        updates.push(LauncherRelease {
+            version: version.to_string(),
+            size: asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+            url,
+            signature_url,
+        });
+    }
+    Ok(updates)
+}
+
+async fn resolve_launcher_update(requested_version: Option<&str>) -> Result<Option<LauncherRelease>, String> {
     let config = launcher_config()?;
-    let releases: Vec<serde_json::Value> = serde_json::from_str(&fetch_releases_text(&config).await?).map_err(|e| e.to_string())?;
-    let current = env!("CARGO_PKG_VERSION");
-    for release in releases { let tag = release.get("tag_name").and_then(|v| v.as_str()).unwrap_or_default(); if !tag.starts_with("launcher-v") { continue; } let version = tag.trim_start_matches("launcher-v"); if !version_newer(version, current) { continue; } if let Some(asset) = release.get("assets").and_then(|v| v.as_array()).and_then(|assets| assets.iter().find(|a| a.get("name").and_then(|v| v.as_str()).map(update_asset_matches).unwrap_or(false))) { return Ok(Some(LauncherUpdate { version: version.into(), url: asset.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or_default().into(), size: asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0) })); } }
-    Ok(None)
+    let feed = fetch_releases_text(&config).await?;
+    let updates = launcher_updates_from_feed(&feed, env!("CARGO_PKG_VERSION"))?;
+    Ok(match requested_version {
+        Some(version) => updates.into_iter().find(|u| u.version == version),
+        None => updates.into_iter().next(),
+    })
 }
 
 #[tauri::command]
-async fn download_launcher_update(app: AppHandle, url: String) -> Result<(), String> {
-    // macOS and Linux: the new version is downloaded by the browser and installed by the player.
-    if !cfg!(windows) { return open_external_url(url); }
-    let response = reqwest::Client::new().get(&url).header("User-Agent", "GorizontLauncher/1.0").send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
-    let total = response.content_length(); let mut downloaded = 0; let mut bytes = Vec::new(); let mut stream = response.bytes_stream(); emit_progress(&app, "Скачиваем обновление лаунчера...", 0, total);
-    while let Some(chunk) = stream.next().await { let chunk = chunk.map_err(|e| e.to_string())?; downloaded += chunk.len() as u64; bytes.extend_from_slice(&chunk); emit_progress(&app, "Скачиваем обновление лаунчера...", downloaded, total); }
-    let path = launcher_data_dir()?.join("GorizontLauncher-update.exe"); fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-    // Verify the installer file was written and has content
-    let file_size = fs::metadata(&path).map_err(|e| e.to_string())?.len();
-    if file_size == 0 {
-        return Err("Скачанный установщик пуст".into());
+async fn check_launcher_update() -> Result<Option<LauncherUpdate>, String> {
+    Ok(resolve_launcher_update(None).await?.map(|release| LauncherUpdate { version: release.version, size: release.size }))
+}
+
+#[tauri::command]
+async fn download_launcher_update(app: AppHandle, version: String) -> Result<(), String> {
+    if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err("Некорректная версия обновления".into());
     }
-    emit_progress(&app, "Устанавливаем обновление поверх текущей версии...", 1, Some(1));
+    let release = resolve_launcher_update(Some(&version)).await?
+        .ok_or_else(|| "Это обновление больше не доступно. Проверьте обновления ещё раз".to_string())?;
+    // macOS and Linux: open the signed asset in the browser; the launcher does not execute it itself.
+    if !cfg!(windows) { return open_external_url(release.url); }
+    let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(Duration::from_secs(30 * 60)).build().map_err(|e| e.to_string())?;
+    let signature_response = http.get(&release.signature_url).header("User-Agent", "GorizontLauncher").send().await.map_err(|e| format!("Не удалось скачать подпись обновления: {e}"))?.error_for_status().map_err(|e| format!("Не удалось скачать подпись обновления: {e}"))?;
+    let signature = signature_response.text().await.map_err(|e| e.to_string())?;
+    if signature.len() > 1024 { return Err("Подпись обновления имеет неверный формат".into()); }
+    let response = http.get(&release.url).header("User-Agent", "GorizontLauncher").send().await.map_err(|e| format!("Не удалось скачать обновление лаунчера: {e}"))?.error_for_status().map_err(|e| format!("Не удалось скачать обновление лаунчера: {e}"))?;
+    const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+    let total = response.content_length();
+    if total.is_some_and(|n| n > MAX_INSTALLER_BYTES) { return Err("Установщик обновления слишком большой".into()); }
+    let mut downloaded = 0u64;
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    emit_progress(&app, "Скачиваем и проверяем подпись обновления...", 0, total);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("Загрузка обновления прервана: {e}"))?;
+        downloaded += chunk.len() as u64;
+        if downloaded > MAX_INSTALLER_BYTES { return Err("Установщик обновления слишком большой".into()); }
+        bytes.extend_from_slice(&chunk);
+        emit_progress(&app, "Скачиваем и проверяем подпись обновления...", downloaded, total);
+    }
+    // Important: no file with an executable name and no process launch until this check succeeds.
+    verify_launcher_signature(&bytes, &signature)?;
+    if let Some(expected) = total { if downloaded != expected { return Err("Установщик обновления загружен не полностью".into()); } }
+    let path = launcher_data_dir()?.join("GorizontLauncher-update.exe");
+    let part = launcher_data_dir()?.join("GorizontLauncher-update.exe.part");
+    let _ = fs::remove_file(&part);
+    if let Err(e) = fs::write(&part, &bytes) { let _ = fs::remove_file(&part); return Err(format!("Не удалось записать установщик: {e}")); }
+    if path.exists() { fs::remove_file(&path).map_err(|e| format!("Не удалось заменить старый установщик: {e}"))?; }
+    fs::rename(&part, &path).map_err(|e| { let _ = fs::remove_file(&part); e.to_string() })?;
+    drop(bytes);
+    emit_progress(&app, "Подпись проверена. Устанавливаем обновление...", 1, Some(1));
     // NSIS updates the existing installation in place; it is never an uninstall action.
     // Use detached process group so the installer survives after this launcher exits.
     let mut cmd = Command::new(&path);
@@ -1923,7 +1958,7 @@ async fn prepare_game_files(app: AppHandle, game_dir: String, version_override: 
 }
 
 #[tauri::command]
-async fn launch_minecraft(app: AppHandle, username: String, ram_mb: u32, game_dir: String, java_path: Option<String>, launcher_jar: Option<String>, version_override: Option<String>, access_token: Option<String>) -> Result<(), String> {
+async fn launch_minecraft(app: AppHandle, username: String, ram_mb: u32, game_dir: String, java_path: Option<String>, launcher_jar: Option<String>, version_override: Option<String>) -> Result<(), String> {
     eprintln!("[LAUNCH] launch_minecraft called: username={}, ram_mb={}, game_dir={}", username, ram_mb, game_dir);
     if username.trim().is_empty() { return Err("Введите ник".into()); }
     if let Err(e) = ensure_assets(&expand_windows_path(&game_dir)) { eprintln!("[LAUNCH] ensure_assets failed: {e}"); }
@@ -1986,7 +2021,9 @@ async fn launch_minecraft(app: AppHandle, username: String, ram_mb: u32, game_di
     let cp_entries: Vec<String> = libraries.into_iter().chain(std::iter::once(jar.to_string_lossy().to_string())).map(|p| escape_windows_arg(&p)).collect();
     let separator = if cfg!(windows) { ";" } else { ":" };
     let classpath = cp_entries.join(separator);
-    let access_token_value = access_token.unwrap_or_else(|| "0".to_string());
+    // Authentication for Gorizont is the plugin's own server-side session. No authentication token is
+    // passed to the game process or written to its command-line log.
+    let access_token_value = "0".to_string();
     // The same UUID the game server derives from the nickname (offline mode), so the client and the server agree
     // on who this player is; mods and chat plugins look players up by it.
     let uuid_value = offline_uuid(&username);
@@ -2061,7 +2098,6 @@ async fn launch_minecraft(app: AppHandle, username: String, ram_mb: u32, game_di
 struct MojangProfile { id: String, name: String }
 
 /// Looks a nickname up in Mojang's database. Returns None when no licensed account has this name.
-#[tauri::command]
 async fn lookup_mojang_profile(username: String) -> Result<Option<MojangProfile>, String> {
     let name = username.trim();
     if name.len() < 3 || name.len() > 16 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return Ok(None); }
@@ -2167,119 +2203,6 @@ async fn get_player_skin(username: String) -> Result<Option<String>, String> {
             Ok(cached().map(|bytes| skin_data_url(&bytes)))
         }
     }
-}
-
-#[tauri::command]
-async fn link_ip_to_account(username: String) -> Result<(), String> {
-    let url = webhook_url();
-    let token = webhook_token();
-    if url.is_empty() || token.is_empty() { return Err("Веб-хук не настроен в конфигурации лаунчера".into()); }
-    Client::new().post(url).bearer_auth(token).json(&serde_json::json!({"username": username})).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?; Ok(())
-}
-
-#[tauri::command]
-async fn auth_login(
-    pool: State<'_, DbPool>,
-    active: State<'_, ActiveAccountState>,
-    request: LoginRequest,
-) -> Result<AuthResponse, String> {
-    // The game server is the source of truth for accounts; fall back to the local
-    // mirror only when the server is unreachable.
-    require_server_key()?;
-    let mut server_token: Option<String> = None;
-    if server_hmac_secret().is_some() {
-        match server_auth_login(request.nickname.clone(), request.password.clone()).await {
-            Ok(reply) => match reply.status.as_str() {
-                "ok" => {
-                    // An older plugin on the server issues no token: "legacy" lets the launcher play on against it.
-                    server_token = Some(reply.token.clone().unwrap_or_else(|| "legacy".into()));
-                }
-                "invalid_password" => return Err("Неверный пароль".into()),
-                "not_found" => return Err("Пользователь не найден".into()),
-                "invalid_input" => return Err("Некорректный ник или пароль".into()),
-                "locked" => return Err(reply.error.clone().unwrap_or_else(|| "Слишком много неудачных попыток, попробуйте позже".into())),
-                other => return Err(reply.error.clone().unwrap_or_else(|| format!("Сервер авторизации: {other}"))),
-            },
-            Err(e) => eprintln!("[AUTH] Server login unavailable, using local account: {e}"),
-        }
-    }
-    let mut response = local_login_or_mirror(&pool, &request.nickname, &request.password, &request.device_fp).await?;
-    response.server_token = server_token;
-    remember_active_account(&active, &response);
-    Ok(response)
-}
-
-#[tauri::command]
-async fn auth_register(
-    pool: State<'_, DbPool>,
-    active: State<'_, ActiveAccountState>,
-    request: RegisterRequest,
-) -> Result<AuthResponse, String> {
-    require_server_key()?;
-    let mut server_token: Option<String> = None;
-    if server_hmac_secret().is_some() {
-        match server_auth_register(request.nickname.clone(), request.password.clone()).await {
-            Ok(reply) => match reply.status.as_str() {
-                "registered" => {
-                    // An older plugin on the server issues no token: "legacy" lets the launcher play on against it.
-                    server_token = Some(reply.token.clone().unwrap_or_else(|| "legacy".into()));
-                }
-                "already_exists" => return Err("Этот ник уже зарегистрирован — используйте вход".into()),
-                "invalid_input" => return Err("Некорректный ник или слишком короткий пароль".into()),
-                other => return Err(format!("Сервер авторизации: {other}")),
-            },
-            Err(e) => eprintln!("[AUTH] Server registration unavailable, using local account: {e}"),
-        }
-    }
-    // Mirror the account locally so the launcher can still issue tokens offline.
-    let mut response = match auth::register_user(&pool, &request.nickname, &request.password, &request.device_fp).await {
-        Ok(response) => response,
-        Err(_) => local_login_or_mirror(&pool, &request.nickname, &request.password, &request.device_fp).await?,
-    };
-    response.server_token = server_token;
-    remember_active_account(&active, &response);
-    Ok(response)
-}
-
-#[tauri::command]
-async fn auth_refresh(
-    pool: State<'_, DbPool>,
-    active: State<'_, ActiveAccountState>,
-    request: RefreshRequest,
-) -> Result<AuthResponse, String> {
-    let response = auth::refresh_tokens(&pool, &request.refresh_token, &request.device_fp).await?;
-    remember_active_account(&active, &response);
-    Ok(response)
-}
-
-#[tauri::command]
-async fn auth_logout(
-    pool: State<'_, DbPool>,
-    active: State<'_, ActiveAccountState>,
-    request: LogoutRequest,
-) -> Result<(), String> {
-    let result = auth::logout_user(&pool, &request.refresh_token).await;
-    if result.is_ok() {
-        let mut guard = active.write().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
-    }
-    result
-}
-
-#[tauri::command]
-async fn auth_me(
-    pool: State<'_, DbPool>,
-    access_token: String,
-) -> Result<auth::UserResponse, String> {
-    auth::get_user_profile(&pool, &access_token).await
-}
-
-#[tauri::command]
-async fn auth_forgot_password(
-    pool: State<'_, DbPool>,
-    request: ForgotPasswordRequest,
-) -> Result<(), String> {
-    auth::forgot_password(&pool, &request.nickname).await
 }
 
 /// Scan user-installed mods in the mods directory
@@ -3154,53 +3077,6 @@ fn open_external_url(url: String) -> Result<(), String> {
 
 // ===================== Server auth client (Bukkit plugin API) =====================
 
-/// HMAC-SHA256 in hex, implemented on top of sha2 so the launcher needs no extra crate.
-fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
-    let block = 64usize;
-    let mut key_block = [0u8; 64];
-    if key.len() > block {
-        let digest = Sha256::digest(key);
-        key_block[..digest.len()].copy_from_slice(&digest);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner_pad = [0x36u8; 64];
-    let mut outer_pad = [0x5cu8; 64];
-    for i in 0..block {
-        inner_pad[i] ^= key_block[i];
-        outer_pad[i] ^= key_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(inner_pad);
-    inner.update(data);
-    let inner_digest = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(outer_pad);
-    outer.update(inner_digest);
-    format!("{:x}", outer.finalize())
-}
-
-/// Shared key for signing server requests.
-///
-/// The key is baked into the launcher at build time from the CI secret
-/// (GORIZONT_HMAC_SECRET via `option_env!`), so players never configure anything.
-/// A runtime environment variable is honoured only for local development.
-/// Honest limitation: the key ships inside the exe and can be extracted, so this
-/// protects against random/accidental requests, not against a targeted attacker.
-/// A launcher built without the server key cannot talk to the game server. It must say so: silently creating a
-/// local-only account makes the player think they are logged in while the server has never heard of them, and
-/// the game then asks for /register or /login.
-fn require_server_key() -> Result<(), String> {
-    if server_hmac_secret().is_some() { return Ok(()); }
-    Err("В этой сборке лаунчера нет ключа сервера авторизации, поэтому вход и регистрация через сервер невозможны. Скачайте свежую версию лаунчера.".into())
-}
-
-fn server_hmac_secret() -> Option<String> {
-    let embedded = option_env!("GORIZONT_HMAC_SECRET").unwrap_or("").trim();
-    if !embedded.is_empty() { return Some(embedded.to_string()); }
-    env::var("GORIZONT_HMAC_SECRET").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
-}
-
 fn server_api_base() -> Result<String, String> {
     let config = launcher_config()?;
     let base = config.server_api_url.trim().trim_end_matches('/').to_string();
@@ -3229,7 +3105,7 @@ fn auth_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 struct ServerAuthReply {
-    /// registered | already_exists | ok | invalid_password | not_found | invalid_input | locked | error
+    /// registered | already_exists | ok | invalid_token | invalid_password | not_found | invalid_input | locked | error
     status: String,
     #[serde(default)]
     error: Option<String>,
@@ -3238,35 +3114,22 @@ struct ServerAuthReply {
     token: Option<String>,
 }
 
-/// Build a fresh signature header: t=<unix>,n=<nonce>,v1=<hmac over "t\nnonce\nbody">.
-fn signed_headers(secret: &str, body: &str) -> (String, String) {
-    let timestamp = chrono::Utc::now().timestamp();
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let canonical = format!("{timestamp}\n{nonce}\n{body}");
-    let signature = hmac_sha256_hex(secret.as_bytes(), canonical.as_bytes());
-    (format!("t={timestamp},n={nonce},v1={signature}"), nonce)
-}
-
-/// Signed request to the plugin API; returns the raw response text.
+/// Request to the plugin API over the pinned HTTPS channel. The client is not trusted by a shared secret:
+/// the server authenticates every sensitive action with its own password/token checks and rate limits.
 async fn server_api_raw_with_timeout(path: &str, body: Option<String>, timeout_secs: u64) -> Result<String, String> {
-    let secret = server_hmac_secret().ok_or_else(|| {
-        "Не задан GORIZONT_HMAC_SECRET — вход через сервер недоступен. Задайте тот же ключ, что в auth.hmacSecret плагина.".to_string()
-    })?;
     let base = server_api_base()?;
     let body_text = body.unwrap_or_default();
-    let (signature, _nonce) = signed_headers(&secret, &body_text);
     let client = auth_http_client(timeout_secs)?;
     let response = if body_text.is_empty() {
-        client.get(format!("{base}{path}")).header("X-Gorizont-Signature", &signature)
+        client.get(format!("{base}{path}"))
     } else {
-        client.post(format!("{base}{path}")).header("X-Gorizont-Signature", &signature)
-            .header("Content-Type", "application/json").body(body_text.clone())
+        client.post(format!("{base}{path}")).header("Content-Type", "application/json").body(body_text)
     };
     let response = response.send().await.map_err(|e| format!("Сервер авторизации недоступен: {e}"))?;
     let status_code = response.status();
     let text = response.text().await.map_err(|e| format!("Не удалось прочитать ответ сервера: {e}"))?;
     if status_code == 401 {
-        return Err("Сервер отклонил подпись запроса: проверьте, что GORIZONT_HMAC_SECRET совпадает с auth.hmacSecret".into());
+        return Err("Сервер не принял запрос. Установите GorizontAuthPlugin 2.1.0 или новее".into());
     }
     if !status_code.is_success() {
         return Err(format!("Сервер авторизации вернул HTTP {status_code}: {text}"));
@@ -3289,8 +3152,8 @@ async fn server_api_call_with_timeout(path: &str, body: Option<String>, timeout_
 }
 
 /// Calls the plugin API again after a transient failure (the hosting panel periodically answers 502).
-/// Only failures without a plugin reply are retried, so password mistakes and a rejected signature
-/// are reported immediately. Login and refresh are safe to repeat: the plugin simply issues/opens
+/// Only failures without a plugin reply are retried, so password mistakes are reported immediately.
+/// Login and refresh are safe to repeat: the plugin simply issues/opens
 /// the session again, while a successful request returns at once.
 async fn server_api_call_retrying(path: &str, body: String, timeout_secs: u64, attempts: u32) -> Result<ServerAuthReply, String> {
     let mut last_error = String::new();
@@ -3299,7 +3162,7 @@ async fn server_api_call_retrying(path: &str, body: String, timeout_secs: u64, a
             Ok(reply) => return Ok(reply),
             Err(e) => {
                 eprintln!("[AUTH] {path} attempt {}/{} failed: {e}", attempt + 1, attempts);
-                let permanent = e.contains("отклонил подпись") || e.contains("Не задан GORIZONT_HMAC_SECRET") || e.contains("не задан server_api_url");
+                let permanent = e.contains("HTTP 4") || e.contains("не задан server_api_url") || e.contains("разрешена только по HTTPS");
                 last_error = e;
                 if permanent || attempt + 1 == attempts { break; }
                 let delay_ms = 200u64.saturating_mul(1u64 << attempt.min(3));
@@ -3314,57 +3177,142 @@ fn credentials_body(nickname: &str, password: &str) -> Result<String, String> {
     serde_json::to_string(&serde_json::json!({
         "nickname": nickname,
         "password": password,
-        "device_fp": "gorizont-launcher",
     })).map_err(|e| e.to_string())
 }
 
-/// Register on the game server (source of truth for accounts).
-#[tauri::command]
-async fn server_auth_register(nickname: String, password: String) -> Result<ServerAuthReply, String> {
-    let body = credentials_body(&nickname, &password)?;
-    server_api_call_retrying("/auth/register", body, 5, 5).await
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct LauncherAuthResult {
+    status: String,
+    error: Option<String>,
+    username: Option<String>,
 }
 
-/// Log in on the game server (source of truth for accounts).
-#[tauri::command]
-async fn server_auth_login(nickname: String, password: String) -> Result<ServerAuthReply, String> {
-    let body = credentials_body(&nickname, &password)?;
-    server_api_call_retrying("/auth/login", body, 5, 5).await
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct LogoutResult {
+    remote_revoked: bool,
+    pending_revoke: bool,
 }
 
-/// At every game start: shows the launcher token to the game server, which then lets this player in from the
-/// current address without /login. Returns "ok", "invalid" (the token is not accepted: sign in again),
-/// "no_token" (signed in with an older launcher: sign in again) or "unavailable" (the auth API did not answer).
-///
-/// The hosting panel sits in front of the plugin API and occasionally answers 502 or drops a request.
-/// A single failed request must not send the player into the game without a session: the server would
-/// then demand /login even though the launcher login was successful. A refresh is idempotent, so retry it.
-#[tauri::command]
-async fn refresh_server_session(username: String, token: Option<String>) -> Result<String, String> {
-    let Some(token) = token.filter(|t| !t.trim().is_empty()) else { return Ok("no_token".into()) };
-    let body = serde_json::to_string(&serde_json::json!({ "nickname": username, "token": token })).map_err(|e| e.to_string())?;
-    match server_api_call_retrying("/auth/refresh", body, 5, 6).await {
-        Ok(reply) => Ok(match reply.status.as_str() {
-            "ok" => "ok",
-            "invalid_token" => "invalid",
-            _ => "unavailable",
-        }.to_string()),
-        Err(e) => { eprintln!("[AUTH] game session refresh unavailable after retries: {e}"); Ok("unavailable".into()) }
+fn session_body(session: &StoredSession) -> Result<String, String> {
+    serde_json::to_string(&serde_json::json!({ "nickname": session.nickname, "token": session.token }))
+        .map_err(|e| e.to_string())
+}
+
+/// Retry revocations that could not reach the server earlier. The token never leaves the OS vault except
+/// in this HTTPS request; a server answer `ok` or `invalid_token` both mean it is no longer usable.
+async fn flush_pending_revocations(vault: &SessionVault) {
+    for session in vault.pending() {
+        let Ok(body) = session_body(&session) else { continue; };
+        match server_api_call("/auth/logout", Some(body)).await {
+            Ok(reply) if reply.status == "ok" || reply.status == "invalid_token" => {
+                if let Err(e) = vault.forget_pending(&session) {
+                    eprintln!("[AUTH] could not finalize queued logout: {e}");
+                }
+            }
+            Ok(_) => break,
+            Err(_) => break,
+        }
     }
 }
 
-/// Sign the check-player request; used to confirm the launcher session server-side.
-#[tauri::command]
-async fn server_auth_check_player(nickname: String) -> Result<serde_json::Value, String> {
-    let secret = server_hmac_secret().ok_or_else(|| "Не задан GORIZONT_HMAC_SECRET".to_string())?;
-    let base = server_api_base()?;
-    let path = format!("/auth/check-player?nickname={}", urlencoding_encode(&nickname));
-    let (signature, _nonce) = signed_headers(&secret, "");
-    let client = auth_http_client(15)?;
-    let response = client.get(format!("{base}{path}")).header("X-Gorizont-Signature", &signature).send().await
+/// Register/login is only the game server's decision. There is no local account database to fall back to.
+async fn launcher_auth(vault: &SessionVault, path: &str, nickname: &str, password: &str, success: &str) -> Result<LauncherAuthResult, String> {
+    vault.available()?;
+    let body = credentials_body(nickname, password)?;
+    let reply = server_api_call_retrying(path, body, 5, 5).await
         .map_err(|e| format!("Сервер авторизации недоступен: {e}"))?;
-    let text = response.text().await.map_err(|e| e.to_string())?;
-    serde_json::from_str(&text).map_err(|e| format!("Некорректный ответ сервера: {e}"))
+    if reply.status != success {
+        return Ok(LauncherAuthResult { status: reply.status, error: reply.error, username: None });
+    }
+    let token = reply.token.filter(|token| !token.is_empty())
+        .ok_or_else(|| "Сервер не выдал токен сессии. Установите GorizontAuthPlugin 2.1.0 или новее".to_string())?;
+    if let Err(e) = vault.replace_active(nickname, &token) {
+        // Do not leave a valid token whose protected storage failed. Best effort immediate revocation.
+        let issued = StoredSession { nickname: nickname.to_string(), token };
+        if let Ok(revoke_body) = session_body(&issued) {
+            let _ = server_api_call("/auth/logout", Some(revoke_body)).await;
+        }
+        return Err(e);
+    }
+    // A previous account and earlier pending logouts are revoked now, or remain queued in the vault.
+    flush_pending_revocations(vault).await;
+    Ok(LauncherAuthResult { status: success.to_string(), error: None, username: Some(nickname.to_string()) })
+}
+
+#[tauri::command]
+async fn launcher_auth_register(vault: State<'_, SessionVault>, nickname: String, password: String) -> Result<LauncherAuthResult, String> {
+    launcher_auth(&vault, "/auth/register", nickname.trim(), &password, "registered").await
+}
+
+#[tauri::command]
+async fn launcher_auth_login(vault: State<'_, SessionVault>, nickname: String, password: String) -> Result<LauncherAuthResult, String> {
+    launcher_auth(&vault, "/auth/login", nickname.trim(), &password, "ok").await
+}
+
+/// Returns only the nickname. The token stays inside the Rust process and the OS credential vault.
+#[tauri::command]
+fn launcher_session(vault: State<'_, SessionVault>) -> Result<Option<SessionInfo>, String> {
+    vault.available()?;
+    Ok(vault.info())
+}
+
+#[tauri::command]
+async fn retry_pending_logout(vault: State<'_, SessionVault>) -> Result<(), String> {
+    vault.available()?;
+    flush_pending_revocations(&vault).await;
+    Ok(())
+}
+
+/// Revoke on the server, then clear local. If the server is unreachable the local copy is removed at once
+/// and the token is kept in the protected pending list for automatic retry; it never returns to plaintext.
+#[tauri::command]
+async fn launcher_logout(vault: State<'_, SessionVault>) -> Result<LogoutResult, String> {
+    vault.available()?;
+    let Some(session) = vault.current() else {
+        flush_pending_revocations(&vault).await;
+        return Ok(LogoutResult { remote_revoked: false, pending_revoke: !vault.pending().is_empty() });
+    };
+    let revoked_now = match session_body(&session) {
+        Ok(body) => server_api_call("/auth/logout", Some(body)).await
+            .map(|reply| reply.status == "ok" || reply.status == "invalid_token").unwrap_or(false),
+        Err(_) => false,
+    };
+    if revoked_now {
+        vault.clear_active()?;
+        flush_pending_revocations(&vault).await;
+        Ok(LogoutResult { remote_revoked: true, pending_revoke: !vault.pending().is_empty() })
+    } else {
+        vault.retire_active()?;
+        Ok(LogoutResult { remote_revoked: false, pending_revoke: true })
+    }
+}
+
+/// At every game start: asks the server to bind its session to the current address. Returns "ok",
+/// "invalid" (server rejected the token; it is removed), "no_token" or "unavailable".
+#[tauri::command]
+async fn refresh_server_session(vault: State<'_, SessionVault>, username: String) -> Result<String, String> {
+    vault.available()?;
+    let Some(session) = vault.current() else { return Ok("no_token".into()); };
+    if !session.nickname.eq_ignore_ascii_case(username.trim()) {
+        return Ok("invalid".into());
+    }
+    let body = session_body(&session)?;
+    match server_api_call_retrying("/auth/refresh", body, 5, 6).await {
+        Ok(reply) => match reply.status.as_str() {
+            "ok" => Ok("ok".into()),
+            "invalid_token" => {
+                vault.clear_active()?;
+                Ok("invalid".into())
+            }
+            _ => Ok("unavailable".into()),
+        },
+        Err(e) => {
+            eprintln!("[AUTH] game session refresh unavailable after retries: {e}");
+            Ok("unavailable".into())
+        }
+    }
 }
 
 /// Server-wide mod moderation: Modrinth projects hidden from everyone and mod files approved to stay.
@@ -3672,26 +3620,21 @@ async fn moderate_mod(nickname: String, password: String, action: String, key: S
     }
 }
 
-/// Minimal percent-encoding for query values (RFC 3986 unreserved characters stay as-is).
-fn urlencoding_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*byte as char),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
-
-/// Local mirror of a server account: create it when missing, then issue launcher tokens.
-async fn local_login_or_mirror(pool: &DbPool, nickname: &str, password: &str, device_fp: &str) -> Result<AuthResponse, String> {
-    match auth::login_user(pool, nickname, password, true, device_fp).await {
-        Ok(response) => Ok(response),
-        Err(_) => {
-            // The account lives on the game server; keep a local mirror for offline tokens.
-            let _ = auth::register_user(pool, nickname, password, device_fp).await;
-            auth::login_user(pool, nickname, password, true, device_fp).await
+/// Remove only files created by the retired local launcher auth. No game data or server data is touched.
+/// Web-view keys from old versions are removed by the frontend before the first render.
+fn remove_legacy_local_auth_files(app: &tauri::AppHandle) {
+    let mut dirs = vec![launcher_data_dir().unwrap_or_else(|_| local_data_root().join("GorizontLauncher"))];
+    if let Ok(dir) = app.path().app_data_dir() { dirs.push(dir); }
+    dirs.sort();
+    dirs.dedup();
+    for dir in dirs {
+        for name in ["auth.db", "auth.db-wal", "auth.db-shm", "jwt.key"] {
+            let path = dir.join(name);
+            if path.is_file() {
+                if let Err(e) = fs::remove_file(&path) {
+                    eprintln!("[AUTH] could not remove retired local-auth file {}: {e}", path.display());
+                }
+            }
         }
     }
 }
@@ -3703,34 +3646,22 @@ fn main() {
     
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_sql::Builder::new().build())
         .setup(|app| {
             let app_handle = app.handle().clone();
+            remove_legacy_local_auth_files(&app_handle);
+            let vault = SessionVault::open();
+            if let Err(error) = vault.available() {
+                eprintln!("[AUTH] protected session storage is unavailable: {error}");
+            }
+            app.manage(vault);
             // Discord activity is best-effort and fully local: it never blocks startup or game launch.
             let presence_server = launcher_config().map(|c| format!("{}:{}", c.server_address, c.server_port)).unwrap_or_default();
             discord_presence::start(presence_server);
-            tauri::async_runtime::block_on(async move {
-                let db_pool = init_db(&app_handle).await.expect("Failed to initialize database");
-                app.manage(db_pool.clone());
-                // Account signed in inside the launcher, shared with the local HTTP API.
-                let active_accounts: ActiveAccountState = std::sync::Arc::new(std::sync::RwLock::new(None));
-                app.manage(active_accounts.clone());
-                let api_port = launcher_config().map(|c| c.launcher_api_port).unwrap_or_else(|_| default_launcher_api_port());
-                
-                // Start HTTP server on port 8080 for server mod communication
-                let http_pool = db_pool.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) = start_http_server(http_pool, active_accounts, api_port).await {
-                        eprintln!("[HTTP] Server error: {}", e);
-                    }
-                });
-            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_system_memory,
             prepare_game_files,
-            lookup_mojang_profile,
             refresh_server_session,
             get_player_skin,
             modrinth_mod_versions,
@@ -3741,13 +3672,11 @@ fn main() {
             get_releases_json,
             download_launcher_update,
             launch_minecraft,
-            link_ip_to_account,
-            auth_login,
-            auth_register,
-            auth_refresh,
-            auth_logout,
-            auth_me,
-            auth_forgot_password,
+            launcher_auth_login,
+            launcher_auth_register,
+            launcher_session,
+            launcher_logout,
+            retry_pending_logout,
             // User mods commands
             scan_user_mods_cmd,
             get_user_mods,
@@ -3765,9 +3694,6 @@ fn main() {
             get_moderation,
             moderate_mod,
             open_external_url,
-            server_auth_register,
-            server_auth_login,
-            server_auth_check_player,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gorizont Launcher"); 
@@ -3883,27 +3809,47 @@ mod server_auth_tests {
     use super::*;
 
     #[test]
-    fn hmac_matches_rfc4231_case2() {
-        // RFC 4231, test case 2: key "Jefe", data "what do ya want for nothing?"
-        let digest = hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
-        assert_eq!(digest, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    fn authentic_launcher_fixture_matches_the_built_in_key_but_tampering_does_not() {
+        // Generated once with tools/sign-launcher.py and the protected owner key. It contains no secret:
+        // only a sample message and its signature, so this also checks that the shipped public key is right.
+        let sample: &[u8] = include_bytes!("../tests/fixtures/launcher-update-sample.bin");
+        let signature = include_str!("../tests/fixtures/launcher-update-sample.bin.sig");
+        verify_launcher_signature(sample, signature).expect("the test signature must match the shipped launcher key");
+        let mut tampered = sample.to_vec();
+        tampered[0] ^= 1;
+        assert!(verify_launcher_signature(&tampered, signature).is_err());
+        assert!(verify_launcher_signature(sample, "AAAA").is_err());
     }
 
     #[test]
-    fn signature_header_has_timestamp_nonce_and_hex() {
-        let (header, nonce) = signed_headers("secret", "{\"nickname\":\"A\"}");
-        assert!(header.starts_with("t="));
-        assert!(header.contains(&format!(",n={nonce},")));
-        let signature = header.split(",v1=").nth(1).expect("v1 part");
-        assert_eq!(signature.len(), 64);
-        assert!(signature.chars().all(|c| c.is_ascii_hexdigit()));
+    fn auth_result_sent_to_the_ui_contains_only_public_fields() {
+        let result = LauncherAuthResult { status: "ok".into(), error: None, username: Some("PlayerOne".into()) };
+        let json = serde_json::to_value(result).unwrap();
+        let keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(keys.contains(&"username") && keys.contains(&"status") && !keys.contains(&"token"));
+        assert!(json.get("token").is_none());
     }
 
     #[test]
-    fn signature_changes_for_different_bodies() {
-        let (first, _) = signed_headers("secret", "body-a");
-        let (second, _) = signed_headers("secret", "body-b");
-        assert_ne!(first.split(",v1=").nth(1), second.split(",v1=").nth(1));
+    fn launcher_feed_requires_a_signature_and_skips_drafts() {
+        let signed = r#"[
+          {"tag_name":"launcher-v9.9.9","draft":true,"assets":[]},
+          {"tag_name":"launcher-v9.9.8","draft":false,"assets":[
+            {"name":"Gorizont-Launcher_Windows_9.9.8_x64-setup.exe","browser_download_url":"https://example.invalid/app.exe","size":123},
+            {"name":"Gorizont-Launcher_Windows_9.9.8_x64-setup.exe.sig","browser_download_url":"https://example.invalid/app.exe.sig","size":88}
+          ]}
+        ]"#;
+        let updates = launcher_updates_from_feed(signed, "2.0.0").unwrap();
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].version, "9.9.8");
+            assert!(updates[0].signature_url.ends_with(".exe.sig"));
+            assert_eq!(updates[0].size, 123);
+            let unsigned = signed.replace("Gorizont-Launcher_Windows_9.9.8_x64-setup.exe.sig", "unrelated");
+            assert!(launcher_updates_from_feed(&unsigned, "2.0.0").is_err(), "an unsigned installer must not be offered");
+        }
+        assert!(launcher_updates_from_feed(signed, "999.0.0").unwrap().is_empty());
     }
     /// Network test: the pack file list must be readable from the real release without downloading the pack.
     #[test]
@@ -4088,19 +4034,6 @@ mod server_auth_tests {
 
         match previous_appdata { Some(v) => env::set_var("LOCALAPPDATA", v), None => env::remove_var("LOCALAPPDATA") }
         let _ = fs::remove_dir_all(&root);
-    }
-    #[test]
-    fn a_launcher_without_the_server_key_refuses_instead_of_going_local() {
-        let _guard = APPDATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = env::var("GORIZONT_HMAC_SECRET").ok();
-        env::remove_var("GORIZONT_HMAC_SECRET");
-        if option_env!("GORIZONT_HMAC_SECRET").unwrap_or("").trim().is_empty() {
-            let message = require_server_key().expect_err("no key: must refuse");
-            assert!(message.contains("нет ключа"), "{message}");
-        }
-        env::set_var("GORIZONT_HMAC_SECRET", "some-key");
-        assert!(require_server_key().is_ok());
-        match previous { Some(v) => env::set_var("GORIZONT_HMAC_SECRET", v), None => env::remove_var("GORIZONT_HMAC_SECRET") }
     }
     fn tiny_png(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];

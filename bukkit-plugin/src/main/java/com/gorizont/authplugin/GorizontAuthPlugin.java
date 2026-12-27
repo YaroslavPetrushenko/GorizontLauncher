@@ -70,10 +70,8 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
     private boolean enableAuth;
     private String apiHost;
     private int apiPort;
-    private String hmacSecret;
     private String tlsKeyStore;
     private String tlsKeyPassword;
-    private int signatureMaxSkewSeconds;
     private int rateLimitPerMinute;
     private int passwordMinLength;
     private int maxLoginAttempts;
@@ -94,6 +92,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
     private BruteForceGuard guard;
     private ModerationStore moderation;
     private AuthHttpServer httpServer;
+    private final NicknameLookup nicknameLookup = NicknameLookup.mojang();
 
     private final Set<String> authenticatedPlayers = ConcurrentHashMap.newKeySet();
     /** Lower-case nicknames of online players whose current session was opened by the launcher token API. */
@@ -134,7 +133,6 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         getLogger().info("Gorizont Auth Plugin enabled!");
         getLogger().info("Auth Enabled: " + enableAuth);
         getLogger().info("Accounts: " + accounts.size());
-        getLogger().info("HMAC signing: " + (hmacSecret != null && !hmacSecret.isEmpty() ? "SET" : "NOT SET (launcher API will reject requests)"));
     }
 
     @Override
@@ -153,11 +151,8 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
 
     private void startApi() {
         try {
-            httpServer = new AuthHttpServer(getLogger(), accounts, hmacSecret, signatureMaxSkewSeconds, rateLimitPerMinute, sessions, passwordMinLength, guard, moderation, moderators);
+            httpServer = new AuthHttpServer(getLogger(), accounts, rateLimitPerMinute, sessions, passwordMinLength, guard, moderation, moderators, nicknameLookup);
             httpServer.start(apiHost, apiPort, getDataFolder().toPath().resolve(tlsKeyStore).normalize(), tlsKeyPassword);
-            if (!httpServer.isSigningConfigured()) {
-                getLogger().warning("auth.hmacSecret is empty — every launcher request will be rejected until it matches the launcher key");
-            }
         } catch (IOException e) {
             getLogger().log(Level.SEVERE, "Failed to start the HTTPS auth API on " + apiHost + ":" + apiPort + ". Проверьте auth.tlsKeyStore/auth.tlsKeyPassword и файл авторизации.", e);
             httpServer = null;
@@ -180,10 +175,8 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         enableAuth = config.getBoolean("auth.enableAuth", true);
         apiHost = config.getString("auth.apiHost", "0.0.0.0");
         apiPort = config.getInt("auth.apiPort", 22754);
-        hmacSecret = config.getString("auth.hmacSecret", "");
         tlsKeyStore = config.getString("auth.tlsKeyStore", "auth-tls.p12");
         tlsKeyPassword = config.getString("auth.tlsKeyPassword", "");
-        signatureMaxSkewSeconds = config.getInt("auth.signatureMaxSkewSeconds", 60);
         rateLimitPerMinute = config.getInt("auth.rateLimitPerMinute", 10);
         // Existing installations may have saved the old weak defaults (4 characters / more attempts).
         // Security floor: at least 8 characters and never more than 5 attempts before an IP lockout.
@@ -216,10 +209,8 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         config.set("auth.enableAuth", true);
         config.set("auth.apiHost", "0.0.0.0");
         config.set("auth.apiPort", 22754);
-        config.set("auth.hmacSecret", "");
         config.set("auth.tlsKeyStore", "auth-tls.p12");
         config.set("auth.tlsKeyPassword", "");
-        config.set("auth.signatureMaxSkewSeconds", 60);
         config.set("auth.rateLimitPerMinute", 10);
         config.set("auth.passwordMinLength", 8);
         config.set("auth.maxLoginAttempts", 5);
@@ -680,7 +671,30 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
             }
             final AccountStore.RegisterResult[] result = new AccountStore.RegisterResult[1];
             final boolean[] lockedAfter = new boolean[1];
+            final String[] blockKind = new String[1];
             async(() -> {
+                if (!accounts.exists(username)) {
+                    // The same check as on the HTTP path: a licensed nickname cannot be claimed with only
+                    // a typed name. Already registered accounts never get here and keep working.
+                    try {
+                        if (nicknameLookup.isLicensed(username)) {
+                            result[0] = AccountStore.RegisterResult.ERROR;
+                            blockKind[0] = "licensed";
+                            lockedAfter[0] = guard.recordFailure(ip);
+                            return;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        blockKind[0] = "unavailable";
+                        guard.cancelAttempt(ip);
+                        return;
+                    } catch (Exception e) {
+                        getLogger().warning("Mojang nickname lookup unavailable during in-game registration: " + e.getMessage());
+                        blockKind[0] = "unavailable";
+                        guard.cancelAttempt(ip);
+                        return;
+                    }
+                }
                 AccountStore.RegisterResult registered;
                 try {
                     registered = accounts.register(username, password);
@@ -701,6 +715,14 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                 if (!stillOnline(player)) return;
                 if (lockedAfter[0]) {
                     player.kickPlayer(PREFIX + "§cСлишком много неудачных попыток. Попробуйте через " + minutesLeft(guard.lockRemainingMillis(ip)) + " мин.");
+                    return;
+                }
+                if ("licensed".equals(blockKind[0])) {
+                    player.sendMessage(PREFIX + "§cЭтот ник принадлежит лицензионному аккаунту Minecraft. Зарегистрировать его по паролю нельзя.");
+                    return;
+                }
+                if ("unavailable".equals(blockKind[0])) {
+                    player.sendMessage(PREFIX + "§cНе удалось проверить ник в Mojang. Повторите регистрацию позже.");
                     return;
                 }
                 switch (result[0]) {
@@ -823,7 +845,6 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                     sender.sendMessage(PREFIX + "§eСтатус плагина:");
                     sender.sendMessage("  Auth enabled: " + enableAuth);
                     sender.sendMessage("  API: " + apiHost + ":" + apiPort + (httpServer == null ? " (не запущен)" : " (работает)"));
-                    sender.sendMessage("  HMAC secret: " + (hmacSecret != null && !hmacSecret.isEmpty() ? "SET" : "NOT SET"));
                     sender.sendMessage("  Accounts: " + accounts.size());
                     sender.sendMessage("  Launcher sessions: " + sessions.size() + (bindSessionToIp ? " (привязаны к IP)" : " (БЕЗ привязки к IP)"));
                     sender.sendMessage("  Authenticated players: " + authenticatedPlayers.size());

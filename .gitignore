@@ -20,4 +20,5 @@ src-tauri/gen/
 test-server/
 paper-server.jar
 gorizont-launcher.exe
+artifacts/
 CON

@@ -7,8 +7,6 @@ import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import java.io.IOException;
@@ -19,7 +17,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
-import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Locale;
 import java.util.Map;
@@ -32,54 +29,41 @@ import java.util.logging.Logger;
 /**
  * HTTP API of the auth plugin, listening on the launcher port (default 22754).
  *
- * The launcher signs every request with HMAC-SHA256 over {@code t + "\n" + nonce + "\n" + body}
- * and sends {@code X-Gorizont-Signature: t=<unix>,n=<nonce>,v1=<hex>}. Requests older than
- * {@link #maxSkewSeconds} and reused nonces are rejected, so a captured request cannot be replayed.
- *
- * Honest limitation: the shared key ships inside the launcher, so a determined attacker who
- * extracts the key can sign requests too. The signature protects against random/accidental
- * requests, not against a targeted reverse-engineering attack.
+ * Every connection uses HTTPS and the launcher pins the public certificate. The API does not rely on
+ * an HMAC key embedded in a public launcher: it would not be a secret. Passwords, one-time 256-bit
+ * tokens, brute-force limits and the moderator list are checked here, on the server.
  */
 public final class AuthHttpServer {
 
-    private static final String SIGNATURE_HEADER = "X-Gorizont-Signature";
-    private static final long NONCE_TTL_MS = 5 * 60 * 1000L;
     private static final int MAX_BODY_BYTES = 16 * 1024;
 
     private final Logger logger;
     private final BruteForceGuard guard;
     private final AccountStore accounts;
-    private final String hmacSecret;
-    private final int maxSkewSeconds;
     private final int rateLimitPerMinute;
     private final LauncherSessions sessions;
     private final int passwordMinLength;
     private final ModerationStore moderation;
     private final Set<String> moderators;
+    private final NicknameLookup nicknameLookup;
 
     private HttpServer server;
     private ExecutorService executor;
 
     private final Map<String, long[]> ipWindows = new ConcurrentHashMap<>();
-    private final Map<String, Long> usedNonces = new ConcurrentHashMap<>();
 
-    public AuthHttpServer(Logger logger, AccountStore accounts, String hmacSecret, int maxSkewSeconds,
+    public AuthHttpServer(Logger logger, AccountStore accounts,
                           int rateLimitPerMinute, LauncherSessions sessions, int passwordMinLength, BruteForceGuard guard,
-                          ModerationStore moderation, Set<String> moderators) {
+                          ModerationStore moderation, Set<String> moderators, NicknameLookup nicknameLookup) {
         this.logger = logger;
         this.moderation = moderation;
         this.moderators = moderators;
         this.guard = guard;
         this.accounts = accounts;
-        this.hmacSecret = hmacSecret == null ? "" : hmacSecret;
-        this.maxSkewSeconds = Math.max(5, maxSkewSeconds);
         this.rateLimitPerMinute = Math.max(1, rateLimitPerMinute);
         this.sessions = sessions;
         this.passwordMinLength = Math.max(1, passwordMinLength);
-    }
-
-    public boolean isSigningConfigured() {
-        return !hmacSecret.isEmpty();
+        this.nicknameLookup = nicknameLookup;
     }
 
     /**
@@ -122,7 +106,7 @@ public final class AuthHttpServer {
         http.createContext("/auth/register", this::handleRegister);
         http.createContext("/auth/login", this::handleLogin);
         http.createContext("/auth/refresh", this::handleRefresh);
-        http.createContext("/auth/check-player", this::handleCheckPlayer);
+        http.createContext("/auth/logout", this::handleLogout);
         http.createContext("/mods/moderation", this::handleModerationList);
         http.createContext("/mods/moderate", this::handleModerate);
         http.start();
@@ -142,13 +126,56 @@ public final class AuthHttpServer {
     // ==================== HANDLERS ====================
 
     private void handleRegister(HttpExchange exchange) throws IOException {
-        withSignedJson(exchange, (body, ip) -> {
+        withJson(exchange, (body, ip) -> {
             // Registration also runs BCrypt and must reserve its slot before hashing. Otherwise a flood
             // of parallel sign-ups can exhaust the CPU or probe existing nicknames without any limit.
             if (!guard.tryAcquire(ip)) return lockedReply(guard.lockRemainingMillis(ip));
             JsonObject json = body;
             String nickname = stringField(json, "nickname");
             String password = stringField(json, "password");
+            JsonObject reply = new JsonObject();
+            if (!AccountStore.validNickname(nickname) || password == null || password.length() < passwordMinLength
+                    || password.getBytes(StandardCharsets.UTF_8).length > 72) {
+                guard.cancelAttempt(ip);
+                reply.addProperty("status", "invalid_input");
+                reply.addProperty("error", "Ник 3-16 символов (латиница, цифры, _), пароль не короче " + passwordMinLength + " символов");
+                return reply;
+            }
+            if (accounts.exists(nickname)) {
+                if (guard.recordFailure(ip)) {
+                    logger.warning("Auth API address locked out after registration attempts (nickname " + nickname + ")");
+                    return lockedReply(guard.lockRemainingMillis(ip));
+                }
+                reply.addProperty("status", "already_exists");
+                reply.addProperty("error", "Ник уже зарегистрирован");
+                return reply;
+            }
+            // A public launcher cannot prove ownership of a licensed Minecraft name. Never create a password
+            // account for one: it could be used to impersonate its owner on an offline-mode server.
+            // Existing accounts are not touched: login does not call this lookup.
+            try {
+                if (nicknameLookup.isLicensed(nickname)) {
+                    if (guard.recordFailure(ip)) {
+                        logger.warning("Auth API address locked out after licensed-nickname attempts (nickname " + nickname + ")");
+                        return lockedReply(guard.lockRemainingMillis(ip));
+                    }
+                    reply.addProperty("status", "nickname_licensed");
+                    reply.addProperty("error", "Этот ник принадлежит лицензионному аккаунту Minecraft. Регистрация по паролю для него недоступна.");
+                    return reply;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                guard.cancelAttempt(ip);
+                reply.addProperty("status", "name_check_unavailable");
+                reply.addProperty("error", "Не удалось проверить ник в Mojang. Повторите регистрацию позже.");
+                return reply;
+            } catch (Exception e) {
+                logger.warning("Mojang nickname lookup unavailable during registration: " + e.getMessage());
+                guard.cancelAttempt(ip);
+                reply.addProperty("status", "name_check_unavailable");
+                reply.addProperty("error", "Не удалось проверить ник в Mojang. Повторите регистрацию позже.");
+                return reply;
+            }
             AccountStore.RegisterResult result;
             try {
                 result = accounts.register(nickname, password);
@@ -160,7 +187,6 @@ public final class AuthHttpServer {
                 error.addProperty("error", "Внутренняя ошибка сервера");
                 return error;
             }
-            JsonObject reply = new JsonObject();
             switch (result) {
                 case REGISTERED -> {
                     guard.recordSuccess(ip);
@@ -192,7 +218,7 @@ public final class AuthHttpServer {
     }
 
     private void handleLogin(HttpExchange exchange) throws IOException {
-        withSignedJson(exchange, (body, ip) -> {
+        withJson(exchange, (body, ip) -> {
             String nickname = stringField(body, "nickname");
             String password = stringField(body, "password");
             // Reserve the attempt ATOMICALLY before the slow BCrypt check. Without this, concurrent requests
@@ -254,7 +280,7 @@ public final class AuthHttpServer {
      * and none is stored in the launcher.
      */
     private void handleRefresh(HttpExchange exchange) throws IOException {
-        withSignedJson(exchange, (body, ip) -> {
+        withJson(exchange, (body, ip) -> {
             String nickname = stringField(body, "nickname");
             String token = stringField(body, "token");
             JsonObject reply = new JsonObject();
@@ -275,51 +301,32 @@ public final class AuthHttpServer {
         });
     }
 
-    private void handleCheckPlayer(HttpExchange exchange) throws IOException {
-        if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
-            respond(exchange, 405, "{\"authorized\":false,\"nickname\":\"\",\"reason\":\"method not allowed\"}");
-            return;
-        }
-        String ip = remoteIp(exchange);
-        if (!allowRequest(ip)) {
-            respond(exchange, 200, "{\"authorized\":false,\"nickname\":\"\",\"reason\":\"rate limited\"}");
-            return;
-        }
-        if (!verifySignature(exchange, "")) {
-            respond(exchange, 200, "{\"authorized\":false,\"nickname\":\"\",\"reason\":\"invalid signature\"}");
-            return;
-        }
-        String nickname = queryParam(exchange.getRequestURI().getRawQuery(), "nickname");
-        JsonObject reply = new JsonObject();
-        String safeNickname = nickname == null ? "" : nickname;
-        reply.addProperty("nickname", safeNickname);
-        if (safeNickname.isEmpty()) {
-            reply.addProperty("authorized", false);
-            reply.addProperty("reason", "nickname is required");
-        } else {
-            boolean authorized = sessions.isAuthorized(safeNickname, null);
-            reply.addProperty("authorized", authorized);
-            if (!authorized) {
-                reply.addProperty("reason", "no launcher session for this nickname");
+    /** The launcher may forget its copy of the token only when the server has removed that token too. */
+    private void handleLogout(HttpExchange exchange) throws IOException {
+        withJson(exchange, false, (body, ip) -> {
+            String nickname = stringField(body, "nickname");
+            String token = stringField(body, "token");
+            JsonObject reply = new JsonObject();
+            if (token != null && !token.isBlank() && sessions.verifyToken(nickname, token)) {
+                sessions.revoke(nickname);
+                reply.addProperty("status", "ok");
+            } else {
+                reply.addProperty("status", "invalid_token");
             }
-        }
-        respond(exchange, 200, reply.toString());
+            return reply;
+        });
     }
 
     // ==================== MOD MODERATION ====================
 
-    /** Public (signed) read of the server-wide lists: blocked Modrinth projects and approved mod hashes. */
+    /** Public read of the server-wide lists: blocked Modrinth projects and approved mod hashes. */
     private void handleModerationList(HttpExchange exchange) throws IOException {
         if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
             respond(exchange, 405, "{\"error\":\"method not allowed\"}");
             return;
         }
-        // No speed limit here: players refresh the lists often so that a block shows up at once. The request is
-        // signed and the answer is a small cached list, so nothing is gained by throttling it.
-        if (!verifySignature(exchange, "")) {
-            respond(exchange, 401, "{\"error\":\"invalid signature\"}");
-            return;
-        }
+        // No speed limit here: players refresh the lists often so that a block shows up at once, and the answer
+        // is a small cached list. It contains no personal data and is not a trust decision.
         respond(exchange, 200, moderation.snapshot().toString());
     }
 
@@ -329,7 +336,7 @@ public final class AuthHttpServer {
      * shows the controls only to moderators, but this check is the real protection.
      */
     private void handleModerate(HttpExchange exchange) throws IOException {
-        withSignedJson(exchange, false, (body, ip) -> {
+        withJson(exchange, false, (body, ip) -> {
             JsonObject reply = new JsonObject();
             String nickname = stringField(body, "nickname");
             String password = stringField(body, "password");
@@ -371,18 +378,18 @@ public final class AuthHttpServer {
         });
     }
 
-    // ==================== SIGNED JSON PLUMBING ====================
+    // ==================== JSON PLUMBING ====================
 
     private interface SignedHandler {
         JsonObject handle(JsonObject body, String ip) throws IOException;
     }
 
-    private void withSignedJson(HttpExchange exchange, SignedHandler handler) throws IOException {
-        withSignedJson(exchange, true, handler);
+    private void withJson(HttpExchange exchange, SignedHandler handler) throws IOException {
+        withJson(exchange, true, handler);
     }
 
     /** @param limited whether the per-IP request limit applies (moderation is not limited: blocking must be instant) */
-    private void withSignedJson(HttpExchange exchange, boolean limited, SignedHandler handler) throws IOException {
+    private void withJson(HttpExchange exchange, boolean limited, SignedHandler handler) throws IOException {
         try {
             if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
                 respond(exchange, 405, "{\"status\":\"error\",\"error\":\"method not allowed\"}");
@@ -396,10 +403,6 @@ public final class AuthHttpServer {
             String bodyText = readBody(exchange);
             if (bodyText == null) {
                 respond(exchange, 413, "{\"status\":\"error\",\"error\":\"Слишком большой запрос\"}");
-                return;
-            }
-            if (!verifySignature(exchange, bodyText)) {
-                respond(exchange, 401, "{\"status\":\"error\",\"error\":\"Неверная подпись запроса\"}");
                 return;
             }
             JsonObject body;
@@ -451,63 +454,6 @@ public final class AuthHttpServer {
         }
     }
 
-    /** Validates X-Gorizont-Signature against t, nonce and body; enforces skew and replay rules. */
-    private boolean verifySignature(HttpExchange exchange, String body) {
-        if (hmacSecret.isEmpty()) return false;
-        String header = exchange.getRequestHeaders().getFirst(SIGNATURE_HEADER);
-        if (header == null || header.isBlank()) return false;
-
-        String timestamp = null;
-        String nonce = null;
-        String signature = null;
-        for (String part : header.split(",")) {
-            String[] pair = part.trim().split("=", 2);
-            if (pair.length != 2) continue;
-            switch (pair[0].trim()) {
-                case "t" -> timestamp = pair[1].trim();
-                case "n" -> nonce = pair[1].trim();
-                case "v1" -> signature = pair[1].trim();
-                default -> { }
-            }
-        }
-        if (timestamp == null || nonce == null || signature == null) return false;
-        if (nonce.length() < 8 || nonce.length() > 128) return false;
-
-        long requestTime;
-        try {
-            requestTime = Long.parseLong(timestamp);
-        } catch (NumberFormatException e) {
-            return false;
-        }
-        long now = System.currentTimeMillis() / 1000L;
-        if (Math.abs(now - requestTime) > maxSkewSeconds) return false;
-
-        long nowMs = System.currentTimeMillis();
-        String canonical = requestTime + "\n" + nonce + "\n" + body;
-        String expected = hmacHex(canonical);
-        boolean valid = expected != null && MessageDigest.isEqual(
-            expected.getBytes(StandardCharsets.UTF_8),
-            signature.toLowerCase(java.util.Locale.ROOT).getBytes(StandardCharsets.UTF_8));
-        if (!valid) return false;
-        // Remember a nonce only after a valid signature: unsigned requests must not be able to fill this map.
-        usedNonces.values().removeIf(seen -> nowMs - seen > NONCE_TTL_MS);
-        return usedNonces.putIfAbsent(nonce, nowMs) == null;
-    }
-
-    private String hmacHex(String data) {
-        try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(hmacSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            byte[] digest = mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
-            StringBuilder hex = new StringBuilder(digest.length * 2);
-            for (byte b : digest) hex.append(String.format("%02x", b));
-            return hex.toString();
-        } catch (Exception e) {
-            logger.severe("HMAC failure: " + e.getMessage());
-            return null;
-        }
-    }
-
     private static String stringField(JsonObject object, String name) {
         if (object == null || !object.has(name) || object.get(name).isJsonNull()) return "";
         try {
@@ -515,17 +461,6 @@ public final class AuthHttpServer {
         } catch (RuntimeException e) {
             return "";
         }
-    }
-
-    private static String queryParam(String rawQuery, String name) {
-        if (rawQuery == null || rawQuery.isEmpty()) return null;
-        for (String part : rawQuery.split("&")) {
-            int eq = part.indexOf('=');
-            if (eq <= 0) continue;
-            if (!part.substring(0, eq).equals(name)) continue;
-            return java.net.URLDecoder.decode(part.substring(eq + 1), StandardCharsets.UTF_8);
-        }
-        return null;
     }
 
     private static String remoteIp(HttpExchange exchange) {

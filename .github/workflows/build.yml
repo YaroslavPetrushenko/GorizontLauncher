@@ -82,24 +82,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - run: npm ci --no-audit --no-fund
-      - name: Require the game server key
-        shell: bash
-        env:
-          GORIZONT_HMAC_SECRET: ${{ secrets.GORIZONT_HMAC_SECRET }}
-        run: |
-          if [ -z "$GORIZONT_HMAC_SECRET" ]; then
-            echo "::error::The GitHub secret GORIZONT_HMAC_SECRET is not set. A launcher built without it cannot talk to the game server, so the release is not built."
-            exit 1
-          fi
       - name: Build
         shell: bash
         run: npm run tauri build -- ${{ matrix.args }}
-        env:
-          # Baked into the launcher with option_env!; never committed to the repository.
-          GORIZONT_HMAC_SECRET: ${{ secrets.GORIZONT_HMAC_SECRET }}
-          CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
       - name: Put the system into the file names
         shell: bash
         env:
@@ -116,7 +103,7 @@ jobs:
               echo "renamed: $base -> Gorizont-Launcher_${LABEL}_${base#*_}"
             done
           done
-      - name: Publish installers
+      - name: Upload installers to the draft release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
@@ -124,9 +111,62 @@ jobs:
           draft: true
           files: ${{ matrix.files }}
 
-  publish:
+  sign:
     needs: build
     if: startsWith(github.ref, 'refs/tags/') && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    # Only this protected environment contains the installer signing key. The owner approves its use.
+    environment: launcher-release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install signature dependency
+        run: python -m pip install --disable-pip-version-check cryptography==50.0.2
+      - name: Download the installers built for this tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p sign-input
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir sign-input
+          find sign-input -maxdepth 1 -type f | sort
+      - name: Sign every installer with the launch key
+        env:
+          LAUNCHER_SIGNING_KEY: ${{ secrets.LAUNCHER_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$LAUNCHER_SIGNING_KEY" ]; then
+            echo "::error::LAUNCHER_SIGNING_KEY is not configured in the launcher-release environment"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/launcher-signing.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$LAUNCHER_SIGNING_KEY" > "$key"
+          chmod 600 "$key"
+          mapfile -t installers < <(find sign-input -maxdepth 1 -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' \) -print | sort)
+          if [ "${#installers[@]}" -eq 0 ]; then
+            echo "::error::No installers were found to sign"
+            exit 1
+          fi
+          python tools/sign-launcher.py --key "$key" "${installers[@]}"
+          for installer in "${installers[@]}"; do
+            python - "$installer" <<'PY'
+          import base64, hashlib, pathlib, sys
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+          path = pathlib.Path(sys.argv[1])
+          signature = base64.b64decode(path.with_name(path.name + '.sig').read_text(encoding='ascii'))
+          public = base64.b64decode('BPTEZgXwF6AHRAkJfwESVwBibXV55+RUsGlj/ZuqGU0=')
+          Ed25519PublicKey.from_public_bytes(public).verify(signature, hashlib.sha256(path.read_bytes()).digest())
+          PY
+            GH_TOKEN="${{ secrets.GITHUB_TOKEN }}" gh release upload "${{ github.ref_name }}" "$installer.sig" --repo "$GITHUB_REPOSITORY" --clobber
+          done
+
+  publish:
+    needs: [build, sign]
+    if: startsWith(github.ref, 'refs/tags/') && needs.build.result == 'success' && needs.sign.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Publish the release

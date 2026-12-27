@@ -5,64 +5,78 @@ import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
+import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AuthHttpServerSecurityTest {
-    private static final String SECRET = "test-signing-secret-for-concurrency-test";
+    private static final String PASSWORD = "correct-horse-battery";
+    private static final NicknameLookup FREE_NAMES = nickname -> false;
 
-    private static String signature(String body) throws Exception {
-        long timestamp = System.currentTimeMillis() / 1000L;
-        String nonce = UUID.randomUUID().toString().replace("-", "");
-        Mac mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-        String canonical = timestamp + "\n" + nonce + "\n" + body;
-        String hex = HexFormat.of().formatHex(mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8)));
-        return "t=" + timestamp + ",n=" + nonce + ",v1=" + hex;
+    private static final class Fixture implements AutoCloseable {
+        final AccountStore accounts;
+        final LauncherSessions sessions;
+        final BruteForceGuard guard;
+        final AuthHttpServer server;
+        final int port;
+        final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+
+        Fixture(Path dir, AccountStore accounts, NicknameLookup lookup) throws Exception {
+            Logger logger = Logger.getLogger("auth-security-test");
+            this.accounts = accounts;
+            sessions = new LauncherSessions(dir.toFile(), 720, true, logger);
+            ModerationStore moderation = new ModerationStore(dir.toFile(), logger);
+            guard = new BruteForceGuard(5, 15, 1440, dir.resolve("bruteforce.json"));
+            try (ServerSocket socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
+            server = new AuthHttpServer(logger, accounts, 1000, sessions, 8, guard, moderation, Set.of("Owner"), lookup);
+            server.startPlainForTests("127.0.0.1", port);
+        }
+
+        Fixture(Path dir, NicknameLookup lookup) throws Exception {
+            this(dir, new AccountStore(dir.toFile(), 8, Logger.getLogger("auth-security-test")), lookup);
+        }
+
+        HttpRequest request(String path, String body) {
+            return HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body))
+                    .timeout(Duration.ofSeconds(30)).build();
+        }
+
+        JsonObject post(String path, String body) throws Exception {
+            HttpResponse<String> response = client.send(request(path, body), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, response.statusCode());
+            return JsonParser.parseString(response.body()).getAsJsonObject();
+        }
+
+        @Override public void close() { server.stop(); }
     }
 
     @Test
     void parallelHttpLoginsCannotGuessMoreThanFivePasswords(@TempDir Path dir) throws Exception {
-        Logger logger = Logger.getLogger("auth-security-test");
-        AccountStore accounts = new AccountStore(dir.toFile(), 8, logger);
-        assertEquals(AccountStore.RegisterResult.REGISTERED, accounts.register("Victim", "correct-horse-battery"));
-        LauncherSessions sessions = new LauncherSessions(dir.toFile(), 720, true, logger);
-        ModerationStore moderation = new ModerationStore(dir.toFile(), logger);
-        BruteForceGuard guard = new BruteForceGuard(5, 15, 1440, dir.resolve("bruteforce.json"));
-        int port;
-        try (ServerSocket socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
-        AuthHttpServer server = new AuthHttpServer(logger, accounts, SECRET, 60, 1000, sessions, 8, guard, moderation, Set.of("Victim"));
-        server.startPlainForTests("127.0.0.1", port);
-        try {
-            HttpClient client = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(5)).build();
+        AccountStore accounts = new AccountStore(dir.toFile(), 8, Logger.getLogger("auth-security-test"));
+        assertEquals(AccountStore.RegisterResult.REGISTERED, accounts.register("Victim", PASSWORD));
+        try (Fixture fixture = new Fixture(dir, accounts, FREE_NAMES)) {
             List<CompletableFuture<HttpResponse<String>>> futures = new ArrayList<>();
             for (int i = 0; i < 24; i++) {
-                String body = "{\"nickname\":\"Victim\",\"password\":\"wrong-guess-" + i + "\",\"device_fp\":\"gorizont-launcher\"}";
-                HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/auth/login"))
-                        .header("Content-Type", "application/json")
-                        .header("X-Gorizont-Signature", signature(body))
-                        .POST(HttpRequest.BodyPublishers.ofString(body))
-                        .timeout(java.time.Duration.ofSeconds(30))
-                        .build();
-                futures.add(client.sendAsync(request, HttpResponse.BodyHandlers.ofString()));
+                String body = "{\"nickname\":\"Victim\",\"password\":\"wrong-guess-" + i + "\"}";
+                futures.add(fixture.client.sendAsync(fixture.request("/auth/login", body), HttpResponse.BodyHandlers.ofString()));
             }
             CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).get(40, TimeUnit.SECONDS);
             int checkedWrongPasswords = 0;
@@ -70,8 +84,7 @@ class AuthHttpServerSecurityTest {
             for (CompletableFuture<HttpResponse<String>> future : futures) {
                 HttpResponse<String> response = future.get();
                 assertEquals(200, response.statusCode());
-                JsonObject json = JsonParser.parseString(response.body()).getAsJsonObject();
-                String status = json.get("status").getAsString();
+                String status = JsonParser.parseString(response.body()).getAsJsonObject().get("status").getAsString();
                 if ("invalid_password".equals(status)) checkedWrongPasswords++;
                 else if ("locked".equals(status) || "error".equals(status)) locked++;
                 else throw new AssertionError("unexpected response: " + response.body());
@@ -80,64 +93,32 @@ class AuthHttpServerSecurityTest {
             // with every later request. Never more than five BCrypt checks can run.
             assertEquals(4, checkedWrongPasswords, "only four guesses may be reported before the fifth locks the IP");
             assertEquals(20, locked);
-            assertTrue(guard.lockRemainingMillis("127.0.0.1") > 0);
+            assertTrue(fixture.guard.lockRemainingMillis("127.0.0.1") > 0);
 
             // Even the real password must not be accepted while the address is locked.
-            String good = "{\"nickname\":\"Victim\",\"password\":\"correct-horse-battery\",\"device_fp\":\"gorizont-launcher\"}";
-            HttpRequest real = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/auth/login"))
-                    .header("Content-Type", "application/json").header("X-Gorizont-Signature", signature(good))
-                    .POST(HttpRequest.BodyPublishers.ofString(good)).timeout(java.time.Duration.ofSeconds(10)).build();
-            JsonObject after = JsonParser.parseString(client.send(real, HttpResponse.BodyHandlers.ofString()).body()).getAsJsonObject();
+            JsonObject after = fixture.post("/auth/login", "{\"nickname\":\"Victim\",\"password\":\"" + PASSWORD + "\"}");
             assertEquals("locked", after.get("status").getAsString());
-        } finally {
-            server.stop();
         }
     }
 
     @Test
-    void oversizedBodyIsRejectedBeforeSignatureOrPasswordCheck(@TempDir Path dir) throws Exception {
-        Logger logger = Logger.getLogger("auth-security-test");
-        AccountStore accounts = new AccountStore(dir.toFile(), 8, logger);
-        LauncherSessions sessions = new LauncherSessions(dir.toFile(), 720, true, logger);
-        ModerationStore moderation = new ModerationStore(dir.toFile(), logger);
-        BruteForceGuard guard = new BruteForceGuard(5, 15, 1440, dir.resolve("gorizont-guard.json"));
-        int port;
-        try (ServerSocket socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
-        AuthHttpServer server = new AuthHttpServer(logger, accounts, SECRET, 60, 1000, sessions, 8, guard, moderation, Set.of());
-        server.startPlainForTests("127.0.0.1", port);
-        try {
+    void oversizedBodyIsRejectedBeforePasswordCheck(@TempDir Path dir) throws Exception {
+        try (Fixture fixture = new Fixture(dir, FREE_NAMES)) {
             String huge = "{\"nickname\":\"Victim\",\"password\":\"" + "x".repeat(20_000) + "\"}";
-            HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/auth/login"))
-                    .header("Content-Type", "application/json").header("X-Gorizont-Signature", "bad")
-                    .POST(HttpRequest.BodyPublishers.ofString(huge)).timeout(java.time.Duration.ofSeconds(10)).build();
-            HttpResponse<String> response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = fixture.client.send(
+                    fixture.request("/auth/login", huge), HttpResponse.BodyHandlers.ofString());
             assertEquals(413, response.statusCode());
-            assertEquals(5, guard.attemptsLeft("127.0.0.1"));
-        } finally {
-            server.stop();
+            assertEquals(5, fixture.guard.attemptsLeft("127.0.0.1"));
         }
     }
 
     @Test
     void parallelRegistrationsCannotCreateSeveralAccountsOrBypassTheLimit(@TempDir Path dir) throws Exception {
-        Logger logger = Logger.getLogger("auth-security-test");
-        AccountStore accounts = new AccountStore(dir.toFile(), 8, logger);
-        LauncherSessions sessions = new LauncherSessions(dir.toFile(), 720, true, logger);
-        ModerationStore moderation = new ModerationStore(dir.toFile(), logger);
-        BruteForceGuard guard = new BruteForceGuard(5, 15, 1440, dir.resolve("bruteforce.json"));
-        int port;
-        try (ServerSocket socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
-        AuthHttpServer server = new AuthHttpServer(logger, accounts, SECRET, 60, 1000, sessions, 8, guard, moderation, Set.of());
-        server.startPlainForTests("127.0.0.1", port);
-        try {
-            HttpClient client = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(5)).build();
+        try (Fixture fixture = new Fixture(dir, FREE_NAMES)) {
             List<CompletableFuture<HttpResponse<String>>> futures = new ArrayList<>();
             for (int i = 0; i < 24; i++) {
-                String body = "{\"nickname\":\"RaceUser\",\"password\":\"different-password-" + i + "\",\"device_fp\":\"gorizont-launcher\"}";
-                HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/auth/register"))
-                        .header("Content-Type", "application/json").header("X-Gorizont-Signature", signature(body))
-                        .POST(HttpRequest.BodyPublishers.ofString(body)).timeout(java.time.Duration.ofSeconds(30)).build();
-                futures.add(client.sendAsync(request, HttpResponse.BodyHandlers.ofString()));
+                String body = "{\"nickname\":\"RaceUser\",\"password\":\"different-password-" + i + "\"}";
+                futures.add(fixture.client.sendAsync(fixture.request("/auth/register", body), HttpResponse.BodyHandlers.ofString()));
             }
             CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).get(40, TimeUnit.SECONDS);
             int registered = 0, exists = 0, locked = 0;
@@ -155,14 +136,77 @@ class AuthHttpServerSecurityTest {
             assertEquals(1, registered, "only one concurrent registration may create the account");
             assertEquals(4, exists, "only four duplicate probes are answered before the fifth locks the IP");
             assertEquals(19, locked);
-            assertTrue(guard.lockRemainingMillis("127.0.0.1") > 0);
+            assertTrue(fixture.guard.lockRemainingMillis("127.0.0.1") > 0);
             int acceptedPasswords = 0;
             for (int i = 0; i < 24; i++) {
-                if (accounts.login("RaceUser", "different-password-" + i) == AccountStore.LoginResult.OK) acceptedPasswords++;
+                if (fixture.accounts.login("RaceUser", "different-password-" + i) == AccountStore.LoginResult.OK) acceptedPasswords++;
             }
             assertEquals(1, acceptedPasswords, "the account has exactly one of the competing passwords");
-        } finally {
-            server.stop();
+        }
+    }
+
+    @Test
+    void licensedNicknameCannotBeRegisteredButExistingAccountStillLogsIn(@TempDir Path dir) throws Exception {
+        AccountStore accounts = new AccountStore(dir.toFile(), 8, Logger.getLogger("auth-security-test"));
+        // Notch is a licensed name. Simulate an account that existed before this rule was introduced.
+        assertEquals(AccountStore.RegisterResult.REGISTERED, accounts.register("Notch", PASSWORD));
+        AtomicInteger lookupCalls = new AtomicInteger();
+        NicknameLookup mojang = nickname -> { lookupCalls.incrementAndGet(); return true; };
+        try (Fixture fixture = new Fixture(dir, accounts, mojang)) {
+            JsonObject login = fixture.post("/auth/login", "{\"nickname\":\"Notch\",\"password\":\"" + PASSWORD + "\"}");
+            assertEquals("ok", login.get("status").getAsString());
+            assertEquals(0, lookupCalls.get(), "login must never depend on Mojang and existing accounts keep working");
+            JsonObject duplicate = fixture.post("/auth/register", "{\"nickname\":\"Notch\",\"password\":\"another-password\"}");
+            assertEquals("already_exists", duplicate.get("status").getAsString(), "registration must not overwrite an existing password");
+            assertTrue(accounts.login("Notch", PASSWORD) == AccountStore.LoginResult.OK);
+        }
+
+        Path fresh = dir.resolve("fresh");
+        java.nio.file.Files.createDirectories(fresh);
+        try (Fixture fixture = new Fixture(fresh, mojang)) {
+            JsonObject refused = fixture.post("/auth/register", "{\"nickname\":\"Notch\",\"password\":\"another-password\"}");
+            assertEquals("nickname_licensed", refused.get("status").getAsString());
+            assertFalse(fixture.accounts.exists("Notch"), "no password account may be created for someone else's licensed nickname");
+        }
+    }
+
+    @Test
+    void mojangOutageFailsClosedAndDoesNotCreateTheAccount(@TempDir Path dir) throws Exception {
+        NicknameLookup unavailable = nickname -> { throw new IOException("HTTP 503"); };
+        try (Fixture fixture = new Fixture(dir, unavailable)) {
+            JsonObject reply = fixture.post("/auth/register", "{\"nickname\":\"NewPlayer\",\"password\":\"" + PASSWORD + "\"}");
+            assertEquals("name_check_unavailable", reply.get("status").getAsString());
+            assertFalse(fixture.accounts.exists("NewPlayer"));
+        }
+    }
+
+    @Test
+    void logoutInvalidatesTheTokenAndRefresh(@TempDir Path dir) throws Exception {
+        try (Fixture fixture = new Fixture(dir, FREE_NAMES)) {
+            String credentials = "{\"nickname\":\"LogoutUser\",\"password\":\"" + PASSWORD + "\"}";
+            JsonObject login = fixture.post("/auth/register", credentials);
+            assertEquals("registered", login.get("status").getAsString());
+            String token = login.get("token").getAsString();
+            assertTrue(fixture.sessions.verifyToken("LogoutUser", token));
+
+            String session = "{\"nickname\":\"LogoutUser\",\"token\":\"" + token + "\"}";
+            assertEquals("ok", fixture.post("/auth/logout", session).get("status").getAsString());
+            assertFalse(fixture.sessions.verifyToken("LogoutUser", token));
+            assertEquals("invalid_token", fixture.post("/auth/refresh", session).get("status").getAsString());
+            assertEquals("invalid_token", fixture.post("/auth/logout", session).get("status").getAsString());
+
+            // Logout of one token must not delete the password: the owner can sign in again.
+            assertEquals("ok", fixture.post("/auth/login", credentials).get("status").getAsString());
+        }
+    }
+
+    @Test
+    void oldUnauthenticatedCheckPlayerEndpointIsGone(@TempDir Path dir) throws Exception {
+        try (Fixture fixture = new Fixture(dir, FREE_NAMES)) {
+            HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + fixture.port + "/auth/check-player?nickname=Anyone"))
+                    .GET().timeout(Duration.ofSeconds(10)).build();
+            HttpResponse<String> response = fixture.client.send(request, HttpResponse.BodyHandlers.ofString());
+            assertEquals(404, response.statusCode(), "the launcher must never be trusted as an authentication oracle");
         }
     }
 }

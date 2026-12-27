@@ -1,0 +1,3 @@
+# Signed update fixture: signature is over exact bytes, never convert line endings.
+src-tauri/tests/fixtures/launcher-update-sample.bin binary
+src-tauri/tests/fixtures/launcher-update-sample.bin.sig binary

@@ -14,13 +14,13 @@ import ExtraMods from './components/ExtraMods';
 import ModrinthBrowser from './components/ModrinthBrowser';
 import { useModeratorPassword } from './components/ModeratorPassword';
 import PlayerAvatar from './components/PlayerAvatar';
-import { clearAccount, loadAccount, saveAccount, type Account } from './account';
-import { saveAuthResponse, clearAuth, tryAutoLogin, type AuthResponse } from './api';
+import type { Account } from './account';
+import { loadSession, logoutLauncher, removeLegacyWebTokens, retryPendingLogout } from './api';
 import { detectLang, makeT, type Lang } from './i18n';
 import { effectiveRam, type SystemMemory } from './ram';
 import type { DownloadProgress, Settings } from './types';
 
-type LauncherUpdate = { version: string; url: string; size: number };
+type LauncherUpdate = { version: string; size: number };
 
 const defaults: Settings = { ram: 4096, ramAuto: true, gameDir: '%APPDATA%/.GorizontLauncher', localVersion: '0.0.0' };
 const SETTINGS_KEY = 'gorizont-settings';
@@ -50,48 +50,24 @@ export default function App() {
   const moderator = useModeratorPassword(t);
   const server = useServerStatus();
 
-  // Auto-login on startup
+  // Old versions kept account data and JWTs in the web view. Remove those copies before anything else;
+  // this is cleanup only, not an authentication source.
+  useEffect(() => {
+    removeLegacyWebTokens();
+  }, []);
+
+  // The Rust process owns the session in the OS credential vault and exposes only its nickname.
   useEffect(() => {
     let cancelled = false;
-    
-    const checkAuth = async () => {
-      // First try to load legacy account
-      const legacyAccount = loadAccount();
-      if (legacyAccount) {
-        if (!cancelled) setAccount(legacyAccount);
-      }
-      
-      // Then try auto-login with stored tokens. It must not touch "busy": the pack may already be downloading,
-      // and clearing the flag would enable Play and start a second update.
-      if (!cancelled) {
-        try {
-          const response = await tryAutoLogin();
-          if (response && !cancelled) {
-            // The refreshed launcher tokens say nothing about the game server: its token is only in the
-            // saved profile and must be carried over, otherwise pressing Play signs the player out.
-            const saved = legacyAccount?.username === response.user.nickname ? legacyAccount : null;
-            const next: Account = {
-              ...saved,
-              username: response.user.nickname,
-              uuid: response.user.id,
-              passHash: response.access_token,
-            };
-            saveAccount(next);
-            setAccount(next);
-          }
-        } catch (e) {
-          // Auto-login failed, will show auth screen
-        } finally {
-          if (!cancelled) {
-            setAuthChecked(true);
-          }
-        }
-      } else if (!cancelled) {
-        setAuthChecked(true);
-      }
-    };
-    
-    checkAuth();
+    loadSession()
+      .then(info => { if (!cancelled) setAccount(info ? { username: info.username } : null); })
+      .catch(e => {
+        if (!cancelled) setAuthNotice(String(e));
+        console.error('Protected session storage is unavailable', e);
+      })
+      .finally(() => { if (!cancelled) setAuthChecked(true); });
+    // Finish any logout that was queued while the game server was unreachable. Best effort, never blocks UI.
+    retryPendingLogout().catch(() => undefined);
     return () => { cancelled = true; };
   }, []);
 
@@ -114,7 +90,17 @@ export default function App() {
   }, [authChecked]);
 
   const persistSettings = (next: Settings) => { setSettings(next); try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(next)); } catch { /* ignore */ } };
-  const logout = () => { clearAccount(); clearAuth(); setAccount(null); setShowSettings(false); setStatus(null); setOfflineLaunch(false); };
+  const forgetSession = () => { setAccount(null); setShowSettings(false); setStatus(null); setOfflineLaunch(false); };
+  const logout = async () => {
+    forgetSession();
+    try {
+      const result = await logoutLauncher();
+      if (result.pendingRevoke) setAuthNotice(t('logoutPending'));
+    } catch (e) {
+      console.error('Logout failed', e);
+      setAuthNotice(String(e));
+    }
+  };
 
   // Whoever asks while an update is running (Play, the periodic check) joins it instead of starting another.
   const preparing = useRef<Promise<boolean> | null>(null);
@@ -142,8 +128,8 @@ export default function App() {
     setStatus(t('checkingUpdates'));
     try {
       // Opens the game session on the server for this launch, so the game does not ask for /login.
-      const session = await invoke<string>('refresh_server_session', { username: account.username, token: account.serverToken ?? null }).catch(e => { console.error('Server session refresh failed', e); return 'unavailable'; });
-      if (session === 'invalid' || session === 'no_token') { logout(); setAuthNotice(t('sessionExpired')); return; }
+      const session = await invoke<string>('refresh_server_session', { username: account.username }).catch(e => { console.error('Server session refresh failed', e); return 'unavailable'; });
+      if (session === 'invalid' || session === 'no_token') { forgetSession(); setAuthNotice(t('sessionExpired')); return; }
       // A transient 502 was already retried in the backend, so 'unavailable' means the game server or
       // its auth plugin is really down. Minecraft must still start in that case (singleplayer, settings,
       // mods): only the automatic server login is skipped. A token the server explicitly rejected is
@@ -151,8 +137,7 @@ export default function App() {
       const offline = session !== 'ok';
       if (!(await prepare())) return;
       setStatus(t('launching'));
-      await invoke('launch_minecraft', { username: account.username, ramMb: effectiveRam(settings, memory), gameDir: settings.gameDir, accessToken: account.passHash });
-      invoke('link_ip_to_account', { username: account.username }).catch(() => undefined);
+      await invoke('launch_minecraft', { username: account.username, ramMb: effectiveRam(settings, memory), gameDir: settings.gameDir });
       gameRunning.current = true;
       setOfflineLaunch(offline);
       setStatus(t('gameStarted'));
@@ -179,7 +164,7 @@ export default function App() {
     // Renew the launcher session for the next launch right away. A failed background refresh never
     // logs the player out; pressing Play performs its own retry and shows the proper message.
     if (account) {
-      invoke<string>('refresh_server_session', { username: account.username, token: account.serverToken ?? null })
+      invoke<string>('refresh_server_session', { username: account.username })
         .then(result => { if (result !== 'ok') console.warn('Background server session refresh:', result); })
         .catch(e => console.warn('Background server session refresh failed', e));
     }
@@ -200,7 +185,7 @@ export default function App() {
     if (!launcherUpdate) return;
     setBusy(true);
     setProgress({ downloaded: 0, total: launcherUpdate.size, percent: 0, stage: t('preparingLauncherUpdate') });
-    invoke('download_launcher_update', { url: launcherUpdate.url })
+    invoke('download_launcher_update', { version: launcherUpdate.version })
       .then(() => { setStatus(t('launcherUpdated')); setBusy(false); })
       .catch(e => { setStatus(String(e)); setBusy(false); });
   };
@@ -216,7 +201,7 @@ export default function App() {
       </div>
     </header>
 
-    {!account ? <main className="content auth-content"><AuthScreen t={t} notice={authNotice} onDone={next => { saveAccount(next); setAuthNotice(''); setAccount(next); }} /></main> :
+    {!account ? <main className="content auth-content"><AuthScreen t={t} notice={authNotice} onDone={next => { setAuthNotice(''); setAccount(next); }} /></main> :
       <main className="content">
         <nav className="main-tabs" role="tablist">
           <button
@@ -250,7 +235,7 @@ export default function App() {
             <div className="hero-kicker"><span /> {t('heroKicker')}</div>
             <h1>{t('heroTitle1')}{t('heroTitle2') && <><br /><em>{t('heroTitle2')}</em></>}</h1>
             <p className="hero-copy">{t('heroCopy')}</p>
-            <div className="welcome-chip"><span className="avatar"><PlayerAvatar username={account.username} uuid={account.uuid} /></span><div><small>{t('welcome')}</small><strong>{account.username}</strong></div></div>
+            <div className="welcome-chip"><span className="avatar"><PlayerAvatar username={account.username} /></span><div><small>{t('welcome')}</small><strong>{account.username}</strong></div></div>
             <div className="pack-line">{t('packVersion')}: <b>{!settings.localVersion || settings.localVersion === '0.0.0' ? '—' : `v${settings.localVersion}`}</b></div>
             <button className="play-button" onClick={play} disabled={busy} aria-busy={busy}>
               {busy ? <Loader2 size={21} className="spin" /> : <Play size={21} fill="currentColor" />}

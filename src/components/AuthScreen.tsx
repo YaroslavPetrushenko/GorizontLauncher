@@ -1,51 +1,11 @@
 import { useEffect, useState, useCallback } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { ShieldCheck, UserRound, Lock, AlertCircle, Eye, EyeOff, Loader2 } from 'lucide-react';
+import { AlertCircle, Eye, EyeOff, Loader2, Lock, ShieldCheck, UserRound } from 'lucide-react';
 import type { T } from '../i18n';
 import { validNick, type Account } from '../account';
+import { loginLauncher, registerLauncher, type LauncherAuthResult } from '../api';
 
-type AuthMode = 'login' | 'register' | 'forgot';
-
-interface AuthResponse {
-  access_token: string;
-  refresh_token: string;
-  server_token?: string | null;
-  user: {
-    id: string;
-    nickname: string;
-    created_at: string;
-    email_verified: boolean;
-  };
-}
-
-interface LoginRequest {
-  nickname: string;
-  password: string;
-  remember: boolean;
-  device_fp: string;
-}
-
-interface RegisterRequest {
-  nickname: string;
-  password: string;
-  device_fp: string;
-}
-
-interface ForgotPasswordRequest {
-  nickname: string;
-}
-
+type AuthMode = 'login' | 'register';
 type Props = { t: T; onDone: (account: Account) => void; notice?: string };
-
-// Generate or retrieve device fingerprint
-function getDeviceFingerprint(): string {
-  let fp = localStorage.getItem('gorizont-device-fp');
-  if (!fp) {
-    fp = 'fp-' + Math.random().toString(36).substring(2, 15) + Date.now().toString(36);
-    localStorage.setItem('gorizont-device-fp', fp);
-  }
-  return fp;
-}
 
 export default function AuthScreen({ t, onDone, notice }: Props) {
   const [mode, setMode] = useState<AuthMode>('login');
@@ -54,266 +14,89 @@ export default function AuthScreen({ t, onDone, notice }: Props) {
   const [passwordConfirm, setPasswordConfirm] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showPasswordConfirm, setShowPasswordConfirm] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState('');
-  const [success, setSuccess] = useState('');
   const [busy, setBusy] = useState(false);
-  const [profile, setProfile] = useState<{ id: string; name: string } | null>(null);
-  const [lookup, setLookup] = useState<'idle' | 'checking' | 'premium' | 'free' | 'error'>('idle');
-  const deviceFp = getDeviceFingerprint();
 
-  // Check Mojang profile for nickname (register mode)
-  useEffect(() => {
-    if (mode !== 'register') { setProfile(null); setLookup('idle'); return; }
-    const nick = nickname.trim();
-    setProfile(null);
-    if (!validNick(nick)) { setLookup('idle'); return; }
-    setLookup('checking');
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      invoke<{ id: string; name: string } | null>('lookup_mojang_profile', { username: nick })
-        .then(found => { if (cancelled) return; setProfile(found); setLookup(found ? 'premium' : 'free'); })
-        .catch(() => { if (!cancelled) setLookup('error'); });
-    }, 600);
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [nickname, mode]);
+  useEffect(() => { setError(''); }, [mode]);
 
-  const validatePassword = useCallback((p: string) => p.length >= 4, []);
   const validateNickname = useCallback((n: string) => validNick(n), []);
+  const validateNewPassword = useCallback((p: string) => p.length >= 8 && new TextEncoder().encode(p).length <= 72, []);
 
   const switchMode = useCallback((newMode: AuthMode) => {
     setMode(newMode);
     setError('');
-    setSuccess('');
     setNickname('');
     setPassword('');
     setPasswordConfirm('');
   }, []);
 
-  const handleAuthSuccess = useCallback((response: AuthResponse) => {
-    // Save tokens to localStorage for auto-login
-    localStorage.setItem('gorizont-access-token', response.access_token);
-    localStorage.setItem('gorizont-refresh-token', response.refresh_token);
-    localStorage.setItem('gorizont-user-id', response.user.id);
-    localStorage.setItem('gorizont-user-nickname', response.user.nickname);
-
-    // Call onDone with account info compatible with existing Account type
-    // Using access_token as passHash for now (backwards compatibility)
-    onDone({
-      username: response.user.nickname,
-      uuid: response.user.id,
-      passHash: response.access_token,
-      serverToken: response.server_token ?? undefined,
-    });
-  }, [onDone]);
+  const errorForStatus = (result: LauncherAuthResult): string => {
+    switch (result.status) {
+      case 'invalid_password':
+      case 'not_found':
+        return t('authErrorInvalidCredentials');
+      case 'already_exists':
+        return t('authErrorUserExists');
+      case 'invalid_input':
+        return mode === 'register' ? t('authErrorWeakPassword') : t('authErrorInvalidCredentials');
+      case 'locked':
+        return t('authErrorLocked');
+      case 'nickname_licensed':
+        return t('authErrorLicensed');
+      case 'name_check_unavailable':
+        return t('authErrorCheckUnavailable');
+      default:
+        return result.error || t('authErrorServer');
+    }
+  };
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     setError('');
-    setSuccess('');
 
     if (mode === 'login') {
       if (!validateNickname(nickname)) return setError(t('errNick'));
-      if (!validatePassword(password)) return setError(t('authErrorInvalidCredentials'));
+      if (!password) return setError(t('authErrorInvalidCredentials'));
       setBusy(true);
       try {
-        const request: LoginRequest = { nickname, password, remember: rememberMe, device_fp: deviceFp };
-        const response = await invoke<AuthResponse>('auth_login', { request });
-        handleAuthSuccess(response);
-        setSuccess(t('authSuccess'));
+        const result = await loginLauncher(nickname.trim(), password);
+        if (result.status !== 'ok' || !result.username) return setError(errorForStatus(result));
+        onDone({ username: result.username });
       } catch (e) {
-        const err = String(e);
-        if (err.includes('Invalid credentials') || err.includes('invalid credentials') || err.includes('not found')) {
-          setError(t('authErrorInvalidCredentials'));
-        } else if (err.includes('network') || err.includes('Network') || err.includes('fetch')) {
-          setError(t('authErrorNetwork'));
-        } else {
-          setError(t('authErrorServer'));
-        }
+        console.error('Launcher sign-in failed', e);
+        setError(String(e));
       } finally { setBusy(false); }
+      return;
     }
 
-    if (mode === 'register') {
-      if (!validateNickname(nickname)) return setError(t('errNick'));
-      if (!validatePassword(password)) return setError(t('authErrorWeakPassword'));
-      if (password !== passwordConfirm) return setError(t('errMismatch'));
-      setBusy(true);
-      try {
-        const request: RegisterRequest = { nickname, password, device_fp: deviceFp };
-        const response = await invoke<AuthResponse>('auth_register', { request });
-        handleAuthSuccess(response);
-        setSuccess(t('authSuccess'));
-      } catch (e) {
-        const err = String(e);
-        if (err.includes('already exists') || err.includes('Already exists')) {
-          setError(t('authErrorUserExists'));
-        } else if (err.includes('network') || err.includes('Network') || err.includes('fetch')) {
-          setError(t('authErrorNetwork'));
-        } else {
-          setError(t('authErrorServer'));
-        }
-      } finally { setBusy(false); }
-    }
-
-    if (mode === 'forgot') {
-      if (!validateNickname(nickname)) return setError(t('errNick'));
-      setBusy(true);
-      try {
-        const request: ForgotPasswordRequest = { nickname };
-        await invoke('auth_forgot_password', { request });
-        setSuccess(t('authForgotSuccess'));
-      } catch (e) {
-        const err = String(e);
-        if (err.includes('network') || err.includes('Network') || err.includes('fetch')) {
-          setError(t('authErrorNetwork'));
-        } else {
-          setError(t('authErrorServer'));
-        }
-      } finally { setBusy(false); }
-    }
+    if (!validateNickname(nickname)) return setError(t('errNick'));
+    if (!validateNewPassword(password)) return setError(t('authErrorWeakPassword'));
+    if (password !== passwordConfirm) return setError(t('errMismatch'));
+    setBusy(true);
+    try {
+      const result = await registerLauncher(nickname.trim(), password);
+      if (result.status !== 'registered' || !result.username) return setError(errorForStatus(result));
+      onDone({ username: result.username });
+    } catch (e) {
+      console.error('Launcher registration failed', e);
+      setError(String(e));
+    } finally { setBusy(false); }
   };
 
-  const renderLoginForm = () => (
-    <>
-      <label>
-        {t('authNickname')}
-        <div className="input-wrapper">
-          <UserRound size={16} className="input-icon" />
-          <input
-            className="text-input"
-            autoFocus
-            autoComplete="username"
-            placeholder={t('authNicknamePlaceholder')}
-            value={nickname}
-            maxLength={16}
-            onChange={e => { setNickname(e.target.value); setError(''); }}
-          />
-        </div>
-      </label>
-      <label>
-        {t('authPassword')}
-        <div className="input-wrapper">
-          <Lock size={16} className="input-icon" />
-          <input
-            className="text-input"
-            type={showPassword ? 'text' : 'password'}
-            autoComplete="current-password"
-            placeholder={t('authPasswordPlaceholder')}
-            value={password}
-            onChange={e => { setPassword(e.target.value); setError(''); }}
-          />
-          <button type="button" className="icon-button" onClick={() => setShowPassword(!showPassword)} aria-label={showPassword ? 'Hide password' : 'Show password'}>
-            {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-          </button>
-        </div>
-      </label>
-      <div className="login-options">
-        <label className="check-row">
-          <input type="checkbox" checked={rememberMe} onChange={e => setRememberMe(e.target.checked)} />
-          <span>{t('authRememberMe')}</span>
-        </label>
-        <button type="button" className="link-button" onClick={() => switchMode('forgot')}>{t('authForgotPassword')}</button>
-      </div>
-      {error && <div className="form-error" role="alert"><AlertCircle size={14} /> {error}</div>}
-      <button className="primary-button" type="submit" disabled={busy}>
-        {busy ? <Loader2 size={18} className="spin" /> : t('authSubmitLogin')}
+  const passwordInput = (value: string, setValue: (v: string) => void, visible: boolean, setVisible: (v: boolean) => void, confirm = false) => (
+    <div className="input-wrapper">
+      <Lock size={16} className="input-icon" />
+      <input
+        className="text-input"
+        type={visible ? 'text' : 'password'}
+        autoComplete={confirm || mode === 'register' ? 'new-password' : 'current-password'}
+        placeholder={confirm ? t('authPasswordConfirmPlaceholder') : t('authPasswordPlaceholder')}
+        value={value}
+        onChange={e => { setValue(e.target.value); setError(''); }}
+      />
+      <button type="button" className="icon-button" onClick={() => setVisible(!visible)} aria-label={visible ? 'Hide password' : 'Show password'}>
+        {visible ? <EyeOff size={16} /> : <Eye size={16} />}
       </button>
-      <p className="auth-switch">{t('authBackToRegister')} <button type="button" className="link-button" onClick={() => switchMode('register')}>{t('authRegister')}</button></p>
-    </>
-  );
-
-  const renderRegisterForm = () => (
-    <>
-      <label>
-        {t('authNickname')}
-        <div className="input-wrapper">
-          <UserRound size={16} className="input-icon" />
-          <input
-            className="text-input"
-            autoFocus
-            autoComplete="username"
-            placeholder={t('authNicknameRegisterPlaceholder')}
-            value={nickname}
-            maxLength={16}
-            onChange={e => { setNickname(e.target.value); setError(''); }}
-          />
-        </div>
-      </label>
-      {lookup !== 'idle' && <div className={`nick-check ${lookup}`}>{lookup === 'checking' ? t('nickChecking') : lookup === 'premium' ? <><img src={`https://mc-heads.net/avatar/${profile?.id}/20`} alt="" />{t('nickPremium', { name: profile?.name ?? '' })}</> : lookup === 'free' ? t('nickFree') : t('nickError')}</div>}
-      <label>
-        {t('authPassword')}
-        <div className="input-wrapper">
-          <Lock size={16} className="input-icon" />
-          <input
-            className="text-input"
-            type={showPassword ? 'text' : 'password'}
-            autoComplete="new-password"
-            placeholder={t('authPasswordPlaceholder')}
-            value={password}
-            onChange={e => { setPassword(e.target.value); setError(''); }}
-          />
-          <button type="button" className="icon-button" onClick={() => setShowPassword(!showPassword)} aria-label={showPassword ? 'Hide password' : 'Show password'}>
-            {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-          </button>
-        </div>
-      </label>
-      <label>
-        {t('authPasswordConfirm')}
-        <div className="input-wrapper">
-          <Lock size={16} className="input-icon" />
-          <input
-            className="text-input"
-            type={showPasswordConfirm ? 'text' : 'password'}
-            autoComplete="new-password"
-            placeholder={t('authPasswordConfirmPlaceholder')}
-            value={passwordConfirm}
-            onChange={e => { setPasswordConfirm(e.target.value); setError(''); }}
-          />
-          <button type="button" className="icon-button" onClick={() => setShowPasswordConfirm(!showPasswordConfirm)} aria-label={showPasswordConfirm ? 'Hide password' : 'Show password'}>
-            {showPasswordConfirm ? <EyeOff size={16} /> : <Eye size={16} />}
-          </button>
-        </div>
-      </label>
-      {error && <div className="form-error" role="alert"><AlertCircle size={14} /> {error}</div>}
-      <button className="primary-button" type="submit" disabled={busy}>
-        {busy ? <Loader2 size={18} className="spin" /> : t('authSubmitRegister')}
-      </button>
-      <p className="auth-switch">{t('authBackToLogin')} <button type="button" className="link-button" onClick={() => switchMode('login')}>{t('authLogin')}</button></p>
-    </>
-  );
-
-  const renderForgotForm = () => (
-    <>
-      <p className="auth-subtitle">{t('authForgotDesc')}</p>
-      <label>
-        {t('authNickname')}
-        <div className="input-wrapper">
-          <UserRound size={16} className="input-icon" />
-          <input
-            className="text-input"
-            autoFocus
-            autoComplete="username"
-            placeholder={t('authNicknamePlaceholder')}
-            value={nickname}
-            maxLength={16}
-            onChange={e => { setNickname(e.target.value); setError(''); }}
-          />
-        </div>
-      </label>
-      {error && <div className="form-error" role="alert"><AlertCircle size={14} /> {error}</div>}
-      {success && <div className="form-success" role="status"><ShieldCheck size={14} /> {success}</div>}
-      <button className="primary-button" type="submit" disabled={busy || success !== ''}>
-        {busy ? <Loader2 size={18} className="spin" /> : t('authSubmitForgot')}
-      </button>
-      <p className="auth-switch">{t('authBackToLogin')} <button type="button" className="link-button" onClick={() => switchMode('login')}>{t('authLogin')}</button></p>
-    </>
-  );
-
-  const renderSuccess = () => (
-    <div className="auth-success">
-      <div className="success-icon"><ShieldCheck size={32} /></div>
-      <h3>{t('authSuccess')}</h3>
-      <p>{t('authWelcome', { name: nickname })}</p>
     </div>
   );
 
@@ -321,36 +104,52 @@ export default function AuthScreen({ t, onDone, notice }: Props) {
     <form className="auth-card" onSubmit={handleSubmit}>
       {notice && <div className="form-error" role="status"><AlertCircle size={14} /> {notice}</div>}
       <div className="auth-icon"><UserRound size={26} /></div>
-      <h2>{mode === 'login' ? t('authLogin') : mode === 'register' ? t('authRegister') : t('authForgotPassword')}</h2>
-      <p className="auth-subtitle">
-        {mode === 'login' ? t('authSubtitle') : mode === 'register' ? 'Создайте аккаунт для входа в Gorizont' : ''}
-      </p>
+      <h2>{mode === 'login' ? t('authLogin') : t('authRegister')}</h2>
+      <p className="auth-subtitle">{mode === 'login' ? t('authSubtitle') : t('authRegisterSubtitle')}</p>
 
       <div className="auth-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          className={`auth-tab ${mode === 'login' ? 'active' : ''}`}
-          onClick={() => switchMode('login')}
-          aria-selected={mode === 'login'}
-        >{t('authLogin')}</button>
-        <button
-          type="button"
-          role="tab"
-          className={`auth-tab ${mode === 'register' ? 'active' : ''}`}
-          onClick={() => switchMode('register')}
-          aria-selected={mode === 'register'}
-        >{t('authRegister')}</button>
+        <button type="button" role="tab" className={`auth-tab ${mode === 'login' ? 'active' : ''}`} onClick={() => switchMode('login')} aria-selected={mode === 'login'}>{t('authLogin')}</button>
+        <button type="button" role="tab" className={`auth-tab ${mode === 'register' ? 'active' : ''}`} onClick={() => switchMode('register')} aria-selected={mode === 'register'}>{t('authRegister')}</button>
       </div>
 
-      {success && mode === 'forgot' ? renderSuccess() : (
-        <>
-          {mode === 'login' && renderLoginForm()}
-          {mode === 'register' && renderRegisterForm()}
-          {mode === 'forgot' && renderForgotForm()}
-        </>
-      )}
+      <label>
+        {t('authNickname')}
+        <div className="input-wrapper">
+          <UserRound size={16} className="input-icon" />
+          <input
+            className="text-input"
+            autoFocus
+            autoComplete="username"
+            placeholder={t('authNicknamePlaceholder')}
+            value={nickname}
+            maxLength={16}
+            onChange={e => { setNickname(e.target.value); setError(''); }}
+          />
+        </div>
+      </label>
+      <label>
+        {t('authPassword')}
+        {passwordInput(password, setPassword, showPassword, setShowPassword)}
+      </label>
+      {mode === 'register' && <>
+        <label>
+          {t('authPasswordConfirm')}
+          {passwordInput(passwordConfirm, setPasswordConfirm, showPasswordConfirm, setShowPasswordConfirm, true)}
+        </label>
+        <p className="auth-subtitle">{t('authRegisterNote')}</p>
+      </>}
 
+      {error && <div className="form-error" role="alert"><AlertCircle size={14} /> {error}</div>}
+      <button className="primary-button" type="submit" disabled={busy}>
+        {busy ? <Loader2 size={18} className="spin" /> : mode === 'login' ? t('authSubmitLogin') : t('authSubmitRegister')}
+      </button>
+      <p className="auth-switch">
+        {mode === 'login' ? t('authBackToRegister') : t('authBackToLogin')}
+        {' '}
+        <button type="button" className="link-button" onClick={() => switchMode(mode === 'login' ? 'register' : 'login')}>
+          {mode === 'login' ? t('authRegister') : t('authLogin')}
+        </button>
+      </p>
       <div className="security-note"><ShieldCheck size={16} /> {t('authStored')}</div>
     </form>
   );
