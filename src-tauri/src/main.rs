@@ -4080,6 +4080,32 @@ mod server_auth_tests {
         assert!(pack_manifest_from_signed_bytes(&wrong_bytes, &config).is_err());
     }
 
+    /// Manual network test against the real public Drive files configured in launcher.config.json.
+    /// Downloads the current archive (about 156 MiB) into TEMP, checks it and removes the temporary copy.
+    #[tokio::test]
+    #[ignore]
+    async fn real_google_drive_release_downloads_and_verifies() {
+        let config = launcher_config().unwrap();
+        assert_eq!(config.modpack_source, "google_drive", "the production Drive configuration must be enabled for this check");
+        let signature_url = google_drive_download_url(&config.google_drive_signature_file_id, &config.google_drive_signature_resource_key).unwrap();
+        let archive_url = google_drive_download_url(&config.google_drive_archive_file_id, &config.google_drive_archive_resource_key).unwrap();
+        let signature = fetch_remote_signature(&signature_url).await.expect("download real modpack.sig from Drive");
+        let game = std::env::temp_dir().join(format!("gorizont-real-drive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&game);
+        let part = pack_part_path(&game, &archive_url);
+        let result = async {
+            download_resumable(&archive_url, &part, |_, _| {}).await?;
+            let bytes = fs::read(&part).map_err(|e| e.to_string())?;
+            verify_modpack_signature(&bytes, &signature)?;
+            let manifest = pack_manifest_from_signed_bytes(&bytes, &config)?;
+            eprintln!("REAL DRIVE PACK OK: version {} ({} bytes), autosave sha256 {}",
+                manifest.pack_version, bytes.len(), format!("{:x}", Sha256::digest(&bytes)));
+            Ok::<(), String>(())
+        }.await;
+        let _ = fs::remove_dir_all(&game);
+        result.expect("real Google Drive archive must download and pass Ed25519 + manifest checks");
+    }
+
     /// Network test: the pack file list must be readable from the real release without downloading the pack.
     #[test]
     #[ignore]

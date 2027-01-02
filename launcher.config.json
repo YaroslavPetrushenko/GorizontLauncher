@@ -11,9 +11,9 @@
   "extra_mods_catalog_url": "",
   "extra_mods_catalog_asset": "extra-mods.json",
   "server_api_url": "https://mc.gorizont.fun:22754",
-  "modpack_source": "github",
-  "google_drive_archive_file_id": "",
-  "google_drive_signature_file_id": "",
+  "modpack_source": "google_drive",
+  "google_drive_archive_file_id": "1-hmP2x40Mide1ghBYA9sQ5YT89rvgRXo",
+  "google_drive_signature_file_id": "1n33zCNqbw-lr0xsHvVL54RvG-iMK5I1Q",
   "google_drive_archive_resource_key": "",
   "google_drive_signature_resource_key": ""
 }
