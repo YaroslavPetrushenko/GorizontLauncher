@@ -7,6 +7,7 @@
 - Модель безопасности, ограничения и результаты проверок: [docs/SECURITY.md](docs/SECURITY.md)
 - Публикация сборок: [docs/MODPACK.md](docs/MODPACK.md)
 - Передача сборки через Google Drive с сохранением Ed25519-подписи: [docs/DRIVE-HANDOVER.md](docs/DRIVE-HANDOVER.md)
+- Полное руководство по передаче проекта, ключам и настройке: [docs/HANDOFF-COMPLETE.md](docs/HANDOFF-COMPLETE.md)
 
 Экран входа и регистрации (интерфейс 2.0.x): [скриншот входа](docs/screenshots/launcher-2.0.0-login.png),
 [скриншот регистрации](docs/screenshots/launcher-2.0.0-registration.png).
