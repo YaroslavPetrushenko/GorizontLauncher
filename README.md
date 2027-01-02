@@ -23,8 +23,8 @@ Gorizont Auth Root CA G2** после компрометации старого 
 на сервер с плагином `2.0.1` и младше: там ещё требовался встроенный HMAC.
 
 Публичный релиз [launcher-v2.1.0](https://github.com/YaroslavPetrushenko/GorizontLauncher/releases/tag/launcher-v2.1.0)
-содержит Windows NSIS/MSI (а также Linux-сборки, если их job завершились) с подписями `.sig` и включённый источник
-**Google Drive**. Предыдущий [launcher-v2.0.1](https://github.com/YaroslavPetrushenko/GorizontLauncher/releases/tag/launcher-v2.0.1)
+содержит Windows NSIS/MSI, macOS Intel/Apple Silicon DMG и Linux AppImage/deb — все шесть установщиков с подписями `.sig`
+и включённый источник **Google Drive**. Предыдущий [launcher-v2.0.1](https://github.com/YaroslavPetrushenko/GorizontLauncher/releases/tag/launcher-v2.0.1)
 остаётся обязательным для G2, но сборку берёт только с GitHub.
 
 ## Что уже есть
