@@ -84,6 +84,8 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
     private boolean rememberIngameLogin;
     private boolean blockSameNameTakeover;
     private boolean hidePasswordsInLog;
+    /** Owner opt-out: when true, new players may claim even Mojang-confirmed licensed nicknames. */
+    private volatile boolean allowLicensedNicknameRegistration;
     private Set<String> moderators = Set.of();
 
     // State
@@ -151,7 +153,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
 
     private void startApi() {
         try {
-            httpServer = new AuthHttpServer(getLogger(), accounts, rateLimitPerMinute, sessions, passwordMinLength, guard, moderation, moderators, nicknameLookup);
+            httpServer = new AuthHttpServer(getLogger(), accounts, rateLimitPerMinute, sessions, passwordMinLength, guard, moderation, moderators, nicknameLookup, allowLicensedNicknameRegistration);
             httpServer.start(apiHost, apiPort, getDataFolder().toPath().resolve(tlsKeyStore).normalize(), tlsKeyPassword);
         } catch (IOException e) {
             getLogger().log(Level.SEVERE, "Failed to start the HTTPS auth API on " + apiHost + ":" + apiPort + ". Проверьте auth.tlsKeyStore/auth.tlsKeyPassword и файл авторизации.", e);
@@ -168,6 +170,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         config.addDefault("auth.rememberIngameLogin", true);
         config.addDefault("auth.blockSameNameTakeover", true);
         config.addDefault("auth.hidePasswordsInLog", true);
+        config.addDefault("auth.allowLicensedNicknameRegistration", true);
         config.addDefault("auth.tlsKeyStore", "auth-tls.p12");
         config.addDefault("auth.tlsKeyPassword", "");
         config.addDefault("auth.moderators", List.of("OgonickYT"));
@@ -193,6 +196,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         rememberIngameLogin = config.getBoolean("auth.rememberIngameLogin", true);
         blockSameNameTakeover = config.getBoolean("auth.blockSameNameTakeover", true);
         hidePasswordsInLog = config.getBoolean("auth.hidePasswordsInLog", true);
+        allowLicensedNicknameRegistration = config.getBoolean("auth.allowLicensedNicknameRegistration", true);
         moderators = config.getStringList("auth.moderators").stream().map(n -> n.toLowerCase(Locale.ROOT)).collect(java.util.stream.Collectors.toUnmodifiableSet());
         config.options().copyDefaults(true);
         saveConfig();
@@ -223,6 +227,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         config.set("auth.rememberIngameLogin", true);
         config.set("auth.blockSameNameTakeover", true);
         config.set("auth.hidePasswordsInLog", true);
+        config.set("auth.allowLicensedNicknameRegistration", true);
         config.set("auth.moderators", List.of("OgonickYT"));
         config.options().copyDefaults(true);
         saveConfig();
@@ -673,7 +678,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
             final boolean[] lockedAfter = new boolean[1];
             final String[] blockKind = new String[1];
             async(() -> {
-                if (!accounts.exists(username)) {
+                if (!allowLicensedNicknameRegistration && !accounts.exists(username)) {
                     // The same check as on the HTTP path: a licensed nickname cannot be claimed with only
                     // a typed name. Already registered accounts never get here and keep working.
                     try {
@@ -831,7 +836,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                 return true;
             }
             if (args.length < 1) {
-                    sender.sendMessage(PREFIX + "§e/gorizontauth <reload|status|unlock <ip|игрок>|revoke <игрок>|unregister <игрок>|setpassword <игрок> <новый_пароль>>");
+                    sender.sendMessage(PREFIX + "§e/gorizontauth <reload|status|unlock <ip|игрок>|revoke <игрок>|unregister <игрок>|setpassword <игрок> <новый_пароль>|createaccount <игрок> <пароль>>");
                 return true;
             }
             switch (args[0].toLowerCase()) {
@@ -905,6 +910,42 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                     });
                     break;
                 }
+                case "createaccount": {
+                    if (args.length != 3) {
+                        sender.sendMessage(PREFIX + "§cИспользование: /gorizontauth createaccount <игрок> <пароль>");
+                        return true;
+                    }
+                    final String target = args[1];
+                    final String initialPassword = args[2];
+                    if (initialPassword.length() < passwordMinLength) {
+                        sender.sendMessage(PREFIX + "§cПароль должен быть не короче " + passwordMinLength + " символов и не длиннее 72 байт.");
+                        return true;
+                    }
+                    final String senderName = sender.getName();
+                    final AccountStore.RegisterResult[] result = new AccountStore.RegisterResult[1];
+                    async(() -> {
+                        try {
+                            // Deliberate OP-only bootstrap: it creates the account even when Mojang reports the
+                            // nickname as licensed. Public registration keeps refusing such nicknames.
+                            result[0] = accounts.register(target, initialPassword);
+                        } catch (RuntimeException e) {
+                            getLogger().severe("Administrator account creation failed for " + target + ": " + e.getMessage());
+                            result[0] = AccountStore.RegisterResult.ERROR;
+                        }
+                    }, () -> {
+                        switch (result[0]) {
+                            case REGISTERED -> {
+                                sessions.revoke(target);
+                                sender.sendMessage(PREFIX + "§aАккаунт " + target + " создан. Войдите в лаунчере через «Войти» с этим ником и паролем.");
+                                getLogger().warning("SECURITY: " + senderName + " bootstrapped password account " + target + " via OP-only command (Mojang lookup bypassed)");
+                            }
+                            case ALREADY_EXISTS -> sender.sendMessage(PREFIX + "§cАккаунт " + target + " уже существует. Для смены пароля: /gorizontauth setpassword " + target + " <новый_пароль>");
+                            case INVALID_INPUT -> sender.sendMessage(PREFIX + "§cНик: 3-16 символов (латиница, цифры, _); пароль от " + passwordMinLength + " символов и не длиннее 72 байт.");
+                            default -> sender.sendMessage(PREFIX + "§cНе удалось сохранить аккаунт. Проверьте права на папку данных и лог сервера.");
+                        }
+                    });
+                    break;
+                }
                 case "unregister": {
                     if (args.length < 2) {
                         sender.sendMessage(PREFIX + "§cИспользование: /gorizontauth unregister <игрок>");
@@ -937,7 +978,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                     break;
                 }
                 default:
-                    sender.sendMessage(PREFIX + "§cНеизвестная подкоманда. Доступные: reload, status, unlock, revoke, unregister, setpassword");
+                    sender.sendMessage(PREFIX + "§cНеизвестная подкоманда. Доступные: reload, status, unlock, revoke, unregister, setpassword, createaccount");
             }
             return true;
         }
@@ -945,9 +986,9 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         @Override
         public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
             if (args.length == 1) {
-                return Arrays.asList("reload", "status", "unlock", "revoke", "unregister", "setpassword");
+                return Arrays.asList("reload", "status", "unlock", "revoke", "unregister", "setpassword", "createaccount");
             }
-            if (args.length == 2 && (args[0].equalsIgnoreCase("unlock") || args[0].equalsIgnoreCase("revoke") || args[0].equalsIgnoreCase("unregister") || args[0].equalsIgnoreCase("setpassword") || args[0].equalsIgnoreCase("resetpassword"))) {
+            if (args.length == 2 && (args[0].equalsIgnoreCase("unlock") || args[0].equalsIgnoreCase("revoke") || args[0].equalsIgnoreCase("unregister") || args[0].equalsIgnoreCase("setpassword") || args[0].equalsIgnoreCase("resetpassword") || args[0].equalsIgnoreCase("createaccount"))) {
                 return new ArrayList<>(Bukkit.getOnlinePlayers().stream().map(Player::getName).toList());
             }
             return Collections.emptyList();

@@ -1,5 +1,5 @@
 name: GorizontAuthPlugin
-version: 2.1.1
+version: 2.1.2
 main: com.gorizont.authplugin.GorizontAuthPlugin
 api-version: 1.21
 author: GorizontLauncher Team
@@ -28,7 +28,7 @@ commands:
     aliases: [cp]
   gorizontauth:
     description: Main plugin command for admin functions
-    usage: /gorizontauth <reload|status|unlock <ip|player>|revoke <player>|unregister <player>|setpassword <player> <newPassword>>
+    usage: /gorizontauth <reload|status|unlock <ip|player>|revoke <player>|unregister <player>|setpassword <player> <newPassword>|createaccount <player> <password>>
     permission: gorizontauth.admin
     aliases: [gauth]
 

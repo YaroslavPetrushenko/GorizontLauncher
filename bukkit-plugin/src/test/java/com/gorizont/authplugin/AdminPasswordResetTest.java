@@ -47,6 +47,7 @@ class AdminPasswordResetTest {
     void serverLogFilterHidesPasswordsInAdminResetCommands() {
         assertTrue(PasswordLogFilter.isSensitive("OgonickYT issued server command: /gorizontauth setpassword OgonickYT " + NEW));
         assertTrue(PasswordLogFilter.isSensitive("Server issued server command: /gorizontauth resetpassword Victim " + NEW));
+        assertTrue(PasswordLogFilter.isSensitive("Server issued server command: /gorizontauth createaccount OgonickYT " + NEW));
         assertTrue(PasswordLogFilter.isSensitive("Victim issued server command: /changepassword " + OLD + " " + NEW));
         assertTrue(PasswordLogFilter.isSensitive("Victim issued server command: /login " + NEW));
         assertFalse(PasswordLogFilter.isSensitive("OgonickYT issued server command: /gorizontauth status"));

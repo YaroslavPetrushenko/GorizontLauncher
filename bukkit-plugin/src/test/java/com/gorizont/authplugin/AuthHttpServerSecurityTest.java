@@ -38,13 +38,17 @@ class AuthHttpServerSecurityTest {
         final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
         Fixture(Path dir, AccountStore accounts, NicknameLookup lookup) throws Exception {
+            this(dir, accounts, lookup, false);
+        }
+
+        Fixture(Path dir, AccountStore accounts, NicknameLookup lookup, boolean allowLicensedNicknames) throws Exception {
             Logger logger = Logger.getLogger("auth-security-test");
             this.accounts = accounts;
             sessions = new LauncherSessions(dir.toFile(), 720, true, logger);
             ModerationStore moderation = new ModerationStore(dir.toFile(), logger);
             guard = new BruteForceGuard(5, 15, 1440, dir.resolve("bruteforce.json"));
             try (ServerSocket socket = new ServerSocket(0)) { port = socket.getLocalPort(); }
-            server = new AuthHttpServer(logger, accounts, 1000, sessions, 8, guard, moderation, Set.of("Owner"), lookup);
+            server = new AuthHttpServer(logger, accounts, 1000, sessions, 8, guard, moderation, Set.of("Owner"), lookup, allowLicensedNicknames);
             server.startPlainForTests("127.0.0.1", port);
         }
 
@@ -177,6 +181,20 @@ class AuthHttpServerSecurityTest {
             JsonObject reply = fixture.post("/auth/register", "{\"nickname\":\"NewPlayer\",\"password\":\"" + PASSWORD + "\"}");
             assertEquals("name_check_unavailable", reply.get("status").getAsString());
             assertFalse(fixture.accounts.exists("NewPlayer"));
+        }
+    }
+
+    @Test
+    void licensedNicknameRegistrationIsAllowedWhenOwnerOptsIn(@TempDir Path dir) throws Exception {
+        NicknameLookup mustNotBeConsulted = nickname -> { throw new AssertionError("Mojang lookup must be skipped when licensed nicknames are allowed"); };
+        AccountStore accounts = new AccountStore(dir.toFile(), 8, Logger.getLogger("auth-security-test"));
+        try (Fixture fixture = new Fixture(dir, accounts, mustNotBeConsulted, true)) {
+            JsonObject reply = fixture.post("/auth/register", "{\"nickname\":\"Notch\",\"password\":\"" + PASSWORD + "\"}");
+            assertEquals("registered", reply.get("status").getAsString());
+            assertTrue(accounts.exists("Notch"));
+            assertEquals(AccountStore.LoginResult.OK, accounts.login("Notch", PASSWORD));
+            JsonObject login = fixture.post("/auth/login", "{\"nickname\":\"Notch\",\"password\":\"" + PASSWORD + "\"}");
+            assertEquals("ok", login.get("status").getAsString());
         }
     }
 

@@ -46,6 +46,7 @@ public final class AuthHttpServer {
     private final ModerationStore moderation;
     private final Set<String> moderators;
     private final NicknameLookup nicknameLookup;
+    private final boolean allowLicensedNicknames;
 
     private HttpServer server;
     private ExecutorService executor;
@@ -54,7 +55,8 @@ public final class AuthHttpServer {
 
     public AuthHttpServer(Logger logger, AccountStore accounts,
                           int rateLimitPerMinute, LauncherSessions sessions, int passwordMinLength, BruteForceGuard guard,
-                          ModerationStore moderation, Set<String> moderators, NicknameLookup nicknameLookup) {
+                          ModerationStore moderation, Set<String> moderators, NicknameLookup nicknameLookup,
+                          boolean allowLicensedNicknames) {
         this.logger = logger;
         this.moderation = moderation;
         this.moderators = moderators;
@@ -64,6 +66,7 @@ public final class AuthHttpServer {
         this.sessions = sessions;
         this.passwordMinLength = Math.max(1, passwordMinLength);
         this.nicknameLookup = nicknameLookup;
+        this.allowLicensedNicknames = allowLicensedNicknames;
     }
 
     /**
@@ -154,7 +157,7 @@ public final class AuthHttpServer {
             // account for one: it could be used to impersonate its owner on an offline-mode server.
             // Existing accounts are not touched: login does not call this lookup.
             try {
-                if (nicknameLookup.isLicensed(nickname)) {
+                if (!allowLicensedNicknames && nicknameLookup.isLicensed(nickname)) {
                     if (guard.recordFailure(ip)) {
                         logger.warning("Auth API address locked out after licensed-nickname attempts (nickname " + nickname + ")");
                         return lockedReply(guard.lockRemainingMillis(ip));
