@@ -21,7 +21,7 @@ import java.util.regex.Pattern;
 final class PasswordLogFilter extends AbstractFilter {
 
     private static final Pattern SENSITIVE = Pattern.compile(
-        "(?i)issued server command: /(login|l|register|reg|changepassword|cp|gorizontauth:\\w+)(\\s|$)");
+        "(?i)issued server command: /(login|l|register|reg|changepassword|cp|gorizontauth(?::\\w+)?\\s+(?:setpassword|resetpassword))(?:\\s|$)");
 
     private static volatile PasswordLogFilter instance;
     private volatile boolean active = true;
@@ -45,7 +45,11 @@ final class PasswordLogFilter extends AbstractFilter {
     }
 
     private Result check(String message) {
-        return active && message != null && SENSITIVE.matcher(message).find() ? Result.DENY : Result.NEUTRAL;
+        return active && isSensitive(message) ? Result.DENY : Result.NEUTRAL;
+    }
+
+    static boolean isSensitive(String message) {
+        return message != null && SENSITIVE.matcher(message).find();
     }
 
     @Override

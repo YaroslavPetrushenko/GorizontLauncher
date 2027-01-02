@@ -129,6 +129,27 @@ public final class AccountStore {
         }
     }
 
+    /**
+     * Administrator reset: replaces the hash without knowing the old password. The caller must revoke all
+     * sessions and tokens after OK. The password is never logged; only a successful hash is persisted.
+     */
+    public synchronized LoginResult resetPassword(String nickname, String newPassword) {
+        if (!validNickname(nickname) || newPassword == null || newPassword.length() < passwordMinLength
+                || newPassword.getBytes(StandardCharsets.UTF_8).length > MAX_PASSWORD_BYTES) return LoginResult.INVALID_INPUT;
+        Account account = accounts.get(key(nickname));
+        if (account == null) return LoginResult.NOT_FOUND;
+        String previous = account.hash;
+        try {
+            account.hash = BCrypt.hashpw(newPassword, BCrypt.gensalt(12));
+            save();
+            return LoginResult.OK;
+        } catch (RuntimeException | IOException e) {
+            logger.severe("Failed to reset password of " + nickname + ": " + e.getMessage());
+            account.hash = previous;
+            return LoginResult.ERROR;
+        }
+    }
+
     /** Admin removal of an account. Returns true if it existed. */
     public synchronized boolean remove(String nickname) {
         if (nickname == null) return false;

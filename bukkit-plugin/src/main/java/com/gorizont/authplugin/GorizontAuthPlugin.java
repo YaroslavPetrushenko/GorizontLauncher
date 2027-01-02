@@ -831,7 +831,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                 return true;
             }
             if (args.length < 1) {
-                    sender.sendMessage(PREFIX + "§e/gorizontauth <reload|status|unlock <ip|игрок>|revoke <игрок>|unregister <игрок>>");
+                    sender.sendMessage(PREFIX + "§e/gorizontauth <reload|status|unlock <ip|игрок>|revoke <игрок>|unregister <игрок>|setpassword <игрок> <новый_пароль>>");
                 return true;
             }
             switch (args[0].toLowerCase()) {
@@ -861,6 +861,48 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                     String ip = online != null ? ipOf(online) : args[1];
                     guard.unlock(ip);
                     sender.sendMessage(PREFIX + "§aАдрес " + ip + " разблокирован.");
+                    break;
+                }
+                case "setpassword":
+                case "resetpassword": {
+                    if (args.length != 3) {
+                        sender.sendMessage(PREFIX + "§cИспользование: /gorizontauth setpassword <игрок> <новый_пароль>");
+                        return true;
+                    }
+                    final String target = args[1];
+                    final String newPassword = args[2];
+                    if (newPassword.length() < passwordMinLength) {
+                        sender.sendMessage(PREFIX + "§cНовый пароль должен быть не короче " + passwordMinLength + " символов и не длиннее 72 байт.");
+                        return true;
+                    }
+                    final String senderName = sender.getName();
+                    final AccountStore.LoginResult[] result = new AccountStore.LoginResult[1];
+                    // BCrypt is deliberately slow; never hash on the server's main thread.
+                    async(() -> {
+                        try {
+                            result[0] = accounts.resetPassword(target, newPassword);
+                        } catch (RuntimeException e) {
+                            getLogger().severe("Administrator password reset failed for " + target + ": " + e.getMessage());
+                            result[0] = AccountStore.LoginResult.ERROR;
+                        }
+                    }, () -> {
+                        switch (result[0]) {
+                            case OK -> {
+                                // Changing a password invalidates every existing login, including queued
+                                // launcher tokens and an online player's authenticated session.
+                                sessions.revoke(target);
+                                authenticatedPlayers.remove(playerKey(target));
+                                removeLauncherMark(target);
+                                Player online = onlinePlayer(playerKey(target));
+                                if (online != null) online.kickPlayer(PREFIX + "§cПароль изменён администратором. Войдите заново.");
+                                sender.sendMessage(PREFIX + "§aПароль игрока " + target + " изменён. Все его сессии и токены отозваны.");
+                                getLogger().warning("SECURITY: " + senderName + " reset password of " + target + " and revoked all sessions/tokens");
+                            }
+                            case NOT_FOUND -> sender.sendMessage(PREFIX + "§cАккаунт " + target + " не найден.");
+                            case INVALID_INPUT -> sender.sendMessage(PREFIX + "§cНик: 3-16 символов (латиница, цифры, _); пароль от " + passwordMinLength + " символов и не длиннее 72 байт.");
+                            default -> sender.sendMessage(PREFIX + "§cНе удалось сохранить новый пароль. Аккаунт не изменён.");
+                        }
+                    });
                     break;
                 }
                 case "unregister": {
@@ -895,7 +937,7 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
                     break;
                 }
                 default:
-                    sender.sendMessage(PREFIX + "§cНеизвестная подкоманда. Доступные: reload, status, unlock, revoke, unregister");
+                    sender.sendMessage(PREFIX + "§cНеизвестная подкоманда. Доступные: reload, status, unlock, revoke, unregister, setpassword");
             }
             return true;
         }
@@ -903,9 +945,9 @@ public class GorizontAuthPlugin extends JavaPlugin implements Listener {
         @Override
         public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
             if (args.length == 1) {
-                return Arrays.asList("reload", "status", "unlock", "revoke", "unregister");
+                return Arrays.asList("reload", "status", "unlock", "revoke", "unregister", "setpassword");
             }
-            if (args.length == 2 && (args[0].equalsIgnoreCase("unlock") || args[0].equalsIgnoreCase("revoke") || args[0].equalsIgnoreCase("unregister"))) {
+            if (args.length == 2 && (args[0].equalsIgnoreCase("unlock") || args[0].equalsIgnoreCase("revoke") || args[0].equalsIgnoreCase("unregister") || args[0].equalsIgnoreCase("setpassword") || args[0].equalsIgnoreCase("resetpassword"))) {
                 return new ArrayList<>(Bukkit.getOnlinePlayers().stream().map(Player::getName).toList());
             }
             return Collections.emptyList();
