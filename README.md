@@ -6,6 +6,7 @@
 - Установка сервера, обновление и откат: [docs/SERVER-SETUP.md](docs/SERVER-SETUP.md)
 - Модель безопасности, ограничения и результаты проверок: [docs/SECURITY.md](docs/SECURITY.md)
 - Публикация сборок: [docs/MODPACK.md](docs/MODPACK.md)
+- Передача сборки через Google Drive с сохранением Ed25519-подписи: [docs/DRIVE-HANDOVER.md](docs/DRIVE-HANDOVER.md)
 
 Экран входа и регистрации (интерфейс 2.0.x): [скриншот входа](docs/screenshots/launcher-2.0.0-login.png),
 [скриншот регистрации](docs/screenshots/launcher-2.0.0-registration.png).
@@ -106,7 +107,7 @@ mvn -f bukkit-plugin\pom.xml package
 ```
 
 На 02.01.2027 в исходниках проходят: плагин — **18 тестов** (8 HTTP/регистрация/выход + 7 `BruteForceGuardTest` + 3 сброса пароля),
-лаунчер — **22 теста**, ещё 7 сетевых/ручных ignored. Отдельно запускалась ручная проверка реального системного хранилища
+лаунчер — **25 тестов**, ещё 7 сетевых/ручных ignored. Отдельно запускалась ручная проверка реального системного хранилища
 (1 ignored-тест прошёл). Подробности и что именно ими покрыто — в [docs/SECURITY.md](docs/SECURITY.md).
 
 Публикация лаунчера — тег `launcher-vX.Y.Z`: сборка Windows/macOS/Linux идёт отдельными job, затем защищённая job

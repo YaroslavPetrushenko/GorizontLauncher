@@ -231,9 +231,23 @@ struct LauncherConfig {
     /// Base URL of the server auth API (the Bukkit plugin listens there).
     #[serde(default = "default_server_api_url")]
     server_api_url: String,
+    /// Where the modpack archive and its detached signature are published: `github` or `google_drive`.
+    #[serde(default = "default_modpack_source")]
+    modpack_source: String,
+    /// Google Drive file IDs stay stable when the maintainers upload a new version of an existing file.
+    #[serde(default)]
+    google_drive_archive_file_id: String,
+    #[serde(default)]
+    google_drive_signature_file_id: String,
+    /// Optional Drive `resourcekey` values from the shared links (one per file, usually empty).
+    #[serde(default)]
+    google_drive_archive_resource_key: String,
+    #[serde(default)]
+    google_drive_signature_resource_key: String,
 }
 
 fn default_server_api_url() -> String { "https://mc.gorizont.fun:22754".to_string() }
+fn default_modpack_source() -> String { "github".to_string() }
 
 fn resolve_effective_config(config: &LauncherConfig, override_opt: &Option<VersionOverride>) -> LauncherConfig {
     match override_opt {
@@ -585,6 +599,8 @@ async fn ensure_pack_mods_list(game_path: &Path) {
     let Ok(text) = fs::read_to_string(game_path.join(".gorizont-installed.json")) else { return };
     let Ok(installed) = serde_json::from_str::<PackManifest>(&text) else { return };
     let Ok(config) = launcher_config() else { return };
+    // Drive mode must not depend on GitHub. Current Drive installs record the list during extraction.
+    if config.modpack_source.eq_ignore_ascii_case("google_drive") { return; }
     let Ok(releases_text) = pack_releases_text(&config).await else { return };
     let Ok(releases) = serde_json::from_str::<Vec<Release>>(&releases_text) else { return };
     let wanted = installed.pack_version.trim_start_matches('v').to_string();
@@ -1020,6 +1036,75 @@ fn pack_part_path(game_path: &Path, url: &str) -> PathBuf {
     game_path.join(".gorizont-download").join(format!("{}.part", &name[..32]))
 }
 
+fn drive_signature_state_path(game_path: &Path) -> PathBuf {
+    game_path.join(".gorizont-drive-signature")
+}
+
+/// Official public-file download endpoint used by the Drive web UI. File IDs and resource keys are opaque
+/// ASCII tokens; validating them keeps configuration mistakes from changing the request URL structure.
+fn google_drive_download_url(file_id: &str, resource_key: &str) -> Result<String, String> {
+    let id = file_id.trim();
+    if !(8..=256).contains(&id.len()) || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err("Некорректный Google Drive file id в launcher.config.json".into());
+    }
+    let mut url = format!("https://drive.usercontent.google.com/download?id={id}&export=download&confirm=t");
+    let key = resource_key.trim();
+    if !key.is_empty() {
+        if !(8..=256).contains(&key.len()) || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Err("Некорректный Google Drive resourcekey в launcher.config.json".into());
+        }
+        url.push_str("&resourcekey=");
+        url.push_str(key);
+    }
+    Ok(url)
+}
+
+/// The detached signature is tiny. Read at most 4 KiB so a wrong Drive link or an HTML confirmation page
+/// cannot make the launcher allocate or treat an arbitrary page as a signature.
+async fn fetch_remote_signature(url: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build().map_err(|e| e.to_string())?;
+    let mut response = client.get(url).header("User-Agent", "GorizontLauncher/2.1")
+        .send().await.map_err(|e| format!("Не удалось получить подпись сборки: {e}"))?;
+    let status = response.status();
+    if !status.is_success() { return Err(format!("Сервер подписи вернул HTTP {status}")); }
+    let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if content_type.to_ascii_lowercase().starts_with("text/html") {
+        return Err("Вместо modpack.sig Google Drive вернул HTML-страницу. Проверьте, что файл доступен всем по ссылке.".into());
+    }
+    if response.content_length().is_some_and(|n| n > 4096) { return Err("Файл подписи слишком большой (ожидается modpack.sig)".into()); }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| format!("Чтение modpack.sig прервано: {e}"))? {
+        if body.len() + chunk.len() > 4096 { return Err("Файл подписи слишком большой (ожидается modpack.sig)".into()); }
+        body.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8(body).map_err(|_| "modpack.sig не является текстовым файлом".to_string())?;
+    let text = text.trim().to_string();
+    if text.is_empty() || text.starts_with('<') { return Err("Получен некорректный файл подписи вместо modpack.sig".into()); }
+    Ok(text)
+}
+
+fn pack_manifest_from_signed_bytes(bytes: &[u8], config: &LauncherConfig) -> Result<PackManifest, String> {
+    let mut archive = ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| format!("Подписанный архив повреждён: {e}"))?;
+    let mut file = archive.by_name(&config.expected_manifest).map_err(|_| format!("В подписанном архиве нет {}", config.expected_manifest))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|e| format!("Не удалось прочитать {}: {e}", config.expected_manifest))?;
+    let manifest: PackManifest = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("Некорректный {}: {e}", config.expected_manifest))?;
+    validate_manifest(&manifest, config)?;
+    Ok(manifest)
+}
+
+fn enforce_minimum_pack_version(minimum_version: Option<&str>, incoming_version: &str) -> Result<(), String> {
+    if let Some(minimum) = minimum_version.map(|v| v.trim().trim_start_matches('v')).filter(|v| !v.is_empty()) {
+        if version_newer(minimum, incoming_version) {
+            return Err(format!("Отказ от отката сборки: установлена {minimum}, а источник предлагает более старую {incoming_version}. Выпустите версию с большим номером."));
+        }
+    }
+    Ok(())
+}
+
 /// Downloads `url` into `part`, continuing after the bytes that are already there. Whatever arrived stays on disk
 /// when the connection or the launcher is lost, so the next attempt asks only for the rest.
 async fn download_resumable(url: &str, part: &Path, mut progress: impl FnMut(u64, Option<u64>)) -> Result<(), String> {
@@ -1051,6 +1136,10 @@ async fn download_resumable(url: &str, part: &Path, mut progress: impl FnMut(u64
             continue;
         }
         if !response.status().is_success() { return Err(format!("Не удалось скачать сборку: сервер ответил {}", response.status())); }
+        let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+        if content_type.starts_with("text/html") {
+            return Err("Вместо архива сервер вернул HTML-страницу. Проверьте, что файл на Google Drive доступен всем по ссылке.".into());
+        }
         let resumed = status == 206 && range.starts_with(&format!("bytes {have}-"));
         if status == 206 && !resumed { let _ = fs::remove_file(part); continue; }
         let total = if resumed { range_total } else { response.content_length() };
@@ -1076,7 +1165,7 @@ async fn download_resumable(url: &str, part: &Path, mut progress: impl FnMut(u64
 static PACK_UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tauri::command]
-async fn download_and_extract_modpack(app: AppHandle, url: String, target_dir: String, expected_sha256: Option<String>, signature_url: Option<String>) -> Result<(), String> {
+async fn download_and_extract_modpack(app: AppHandle, url: String, target_dir: String, expected_sha256: Option<String>, signature_url: Option<String>, minimum_version: Option<String>) -> Result<String, String> {
     eprintln!("[DEBUG] download_and_extract_modpack called: url={}, target_dir={}", url, target_dir);
     let target = expand_windows_path(&target_dir); fs::create_dir_all(&target).map_err(|e| e.to_string())?; let config = launcher_config()?;
 
@@ -1085,10 +1174,17 @@ async fn download_and_extract_modpack(app: AppHandle, url: String, target_dir: S
     let bytes = fs::read(&part).map_err(|e| e.to_string())?;
     if let Some(expected) = expected_sha256 { let actual = format!("{:x}", Sha256::digest(&bytes)); if actual.to_lowercase() != expected.to_lowercase() { let _ = fs::remove_file(&part); return Err("Проверка SHA-256 не пройдена".into()); } }
 // Modpacks are installed only when their signature is valid.
-    let signature_url = signature_url.ok_or_else(|| "В релизе нет подписи modpack.sig: сборка не будет установлена".to_string())?;
-    let signature = reqwest::Client::new().get(&signature_url).header("User-Agent", "GorizontLauncher/1.0").send().await.and_then(|r| r.error_for_status()).map_err(|e| format!("Не удалось скачать подпись: {e}"))?.text().await.map_err(|e| e.to_string())?;
+    let signature_url = signature_url.ok_or_else(|| "В источнике нет подписи modpack.sig: сборка не будет установлена".to_string())?;
+    let signature = fetch_remote_signature(&signature_url).await?;
     // A damaged file must not be continued next time, so it is thrown away.
-    if let Err(e) = verify_modpack_signature(&bytes, &signature) { let _ = fs::remove_file(&part); return Err(e); }
+    if let Err(e) = verify_modpack_signature(&bytes, &signature.trim()) { let _ = fs::remove_file(&part); return Err(e); }
+    // A signature proves the authorized signer made this archive, not that it is a new version. Do not let
+    // a compromised storage account silently downgrade an installation to an older signed pack.
+    let signed_manifest = pack_manifest_from_signed_bytes(&bytes, &config)?;
+    if let Err(error) = enforce_minimum_pack_version(minimum_version.as_deref(), &signed_manifest.pack_version) {
+        let _ = fs::remove_file(&part);
+        return Err(error);
+    }
     // The player's own mods are set aside only now, when the new pack is complete and trusted.
     let approved_mods = backup_approved_user_mods(&target).unwrap_or_default();
     emit_progress(&app, "Распаковка модов...", 0, Some(bytes.len() as u64));
@@ -1103,7 +1199,65 @@ let cursor = io::Cursor::new(bytes); let mut archive = ZipArchive::new(cursor).m
     fs::write(target.join(".gorizont-installed.json"), serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(&part);
 
-    emit_progress(&app, "Готово", 1, Some(1)); Ok(())
+    emit_progress(&app, "Готово", 1, Some(1)); Ok(signature.trim().to_string())
+}
+
+fn installed_drive_pack(game_path: &Path, config: &LauncherConfig) -> Option<PackManifest> {
+    let text = fs::read_to_string(game_path.join(".gorizont-installed.json")).ok()?;
+    let manifest: PackManifest = serde_json::from_str(&text).ok()?;
+    validate_manifest(&manifest, config).ok()?;
+    Some(manifest)
+}
+
+fn installed_pack_files_ready(game_path: &Path, config: &LauncherConfig) -> bool {
+    let version_id = pack_version_id(game_path, config);
+    if version_id.is_empty() { return false; }
+    let profile = game_path.join("versions").join(&version_id);
+    let libraries = game_path.join("libraries");
+    profile.join(format!("{version_id}.jar")).is_file()
+        && profile.join(format!("{version_id}.json")).is_file()
+        && libraries.exists() && libraries.read_dir().map(|d| d.count()).unwrap_or(0) > 0
+        && pack_mods_present(game_path)
+}
+
+/// Google Drive source. The signature is the release marker: maintainers replace the two Drive files in
+/// place, and a changed valid signature makes the launcher fetch and verify the new archive. An identical
+/// signature with intact local files skips the download. Drive account compromise alone cannot forge a pack.
+async fn update_modpack_from_google_drive(app: &AppHandle, config: &LauncherConfig, target: &Path) -> Result<String, String> {
+    let signature_url = google_drive_download_url(&config.google_drive_signature_file_id, &config.google_drive_signature_resource_key)
+        .map_err(|e| format!("Google Drive (modpack.sig): {e}"))?;
+    let archive_url = google_drive_download_url(&config.google_drive_archive_file_id, &config.google_drive_archive_resource_key)
+        .map_err(|e| format!("Google Drive (modpack.zip): {e}"))?;
+    let installed = installed_drive_pack(target, config);
+    let ready = installed.is_some() && installed_pack_files_ready(target, config);
+    let signature_state_path = drive_signature_state_path(target);
+    emit_progress(app, "Проверка подписи сборки на Google Drive...", 0, None);
+    let remote_signature = match fetch_remote_signature(&signature_url).await {
+        Ok(signature) => signature,
+        Err(error) => {
+            if ready {
+                eprintln!("[PACK] Google Drive unavailable, keeping the installed verified pack: {error}");
+                return Ok(installed.unwrap().pack_version);
+            }
+            return Err(error);
+        }
+    };
+    let installed_signature = fs::read_to_string(&signature_state_path).unwrap_or_default();
+    if ready && installed_signature.trim() == remote_signature.trim() {
+        eprintln!("[PACK] Google Drive signature unchanged; the installed pack is current");
+        return Ok(installed.unwrap().pack_version);
+    }
+    eprintln!("[PACK] Google Drive signature changed or local pack incomplete; downloading a signed update");
+    emit_progress(app, "Скачиваем подписанную сборку с Google Drive...", 0, None);
+    let minimum_version = installed.as_ref().map(|manifest| manifest.pack_version.clone());
+    let verified_signature = download_and_extract_modpack(
+        app.clone(), archive_url, target.to_string_lossy().to_string(), None, Some(signature_url), minimum_version,
+    ).await?;
+    fs::write(&signature_state_path, format!("{}\n", verified_signature.trim()))
+        .map_err(|e| format!("Сборка установлена, но не удалось сохранить отметку её подписи: {e}"))?;
+    let updated = installed_drive_pack(target, config).ok_or_else(|| "После установки не удалось прочитать manifest.json".to_string())?;
+    eprintln!("[PACK] Google Drive update installed and signature recorded: {}", updated.pack_version);
+    Ok(updated.pack_version)
 }
 
 /// The installer of a launcher release that fits this system.
@@ -1308,6 +1462,13 @@ let log_file = std::env::temp_dir().join("gorizont_launcher.log");
     let target = expand_windows_path(&target_dir);
     log(&format!("target_dir expanded={:?}", target));
     let _ = remove_blocked_resourcepacks(&target);
+    if effective_config.modpack_source.eq_ignore_ascii_case("google_drive") {
+        log("modpack source: Google Drive (signed archive + modpack.sig)");
+        return update_modpack_from_google_drive(&app, &effective_config, &target).await;
+    }
+    if !effective_config.modpack_source.eq_ignore_ascii_case("github") {
+        return Err(format!("Неизвестный источник сборки modpack_source={:?}. Допустимо: github или google_drive.", effective_config.modpack_source));
+    }
     let marker = target.join(".gorizont-installed.json");
     log(&format!("marker={:?}, exists={}", marker, marker.exists()));
     
@@ -1554,7 +1715,7 @@ let log_file = std::env::temp_dir().join("gorizont_launcher.log");
                         if force_update || latest != local_version.trim_start_matches('v') || !marker.exists() {
                             emit("Скачивание модпака с GitHub...", 0, None);
                             log("Downloading from GitHub...");
-                            download_and_extract_modpack(app, asset_url, target_dir, None, signature_url).await?;
+                            download_and_extract_modpack(app, asset_url, target_dir, None, signature_url, None).await?;
                             return Ok(latest);
                         }
                         return Ok(latest);
@@ -3851,6 +4012,74 @@ mod server_auth_tests {
         }
         assert!(launcher_updates_from_feed(signed, "999.0.0").unwrap().is_empty());
     }
+
+    #[test]
+    fn google_drive_urls_are_built_from_valid_ids_only() {
+        let url = google_drive_download_url("AbCdEfGh_1234567890-xyz", "0-AbCd_12345678").unwrap();
+        assert_eq!(url, "https://drive.usercontent.google.com/download?id=AbCdEfGh_1234567890-xyz&export=download&confirm=t&resourcekey=0-AbCd_12345678");
+        for invalid in ["", "short", "has space", "../etc/passwd", "a&resourcekey=bad", "кириллица"] {
+            assert!(google_drive_download_url(invalid, "").is_err(), "id must be rejected: {invalid}");
+        }
+        assert!(google_drive_download_url("AbCdEfGh_1234567890", "bad key").is_err());
+    }
+
+    fn one_shot_http(status: &'static str, content_type: &'static str, body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request);
+            let header = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = socket.write_all(header.as_bytes());
+            let _ = socket.write_all(&body);
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn drive_signature_fetch_accepts_plain_signature_and_rejects_html_or_huge_files() {
+        let (url, server) = one_shot_http("200 OK", "application/octet-stream", b"  abcdefghijklmnopqrstuvwxyz0123456789+/==\r\n".to_vec());
+        assert_eq!(fetch_remote_signature(&url).await.unwrap(), "abcdefghijklmnopqrstuvwxyz0123456789+/==");
+        server.join().unwrap();
+
+        let (url, server) = one_shot_http("200 OK", "text/html; charset=utf-8", b"<html>Google Drive sign in</html>".to_vec());
+        let error = fetch_remote_signature(&url).await.unwrap_err();
+        assert!(error.contains("HTML"), "{error}");
+        server.join().unwrap();
+
+        let (url, server) = one_shot_http("200 OK", "text/plain", vec![b'A'; 5000]);
+        let error = fetch_remote_signature(&url).await.unwrap_err();
+        assert!(error.contains("слишком большой"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn signed_drive_pack_cannot_be_downgraded_or_escape_manifest_validation() {
+        use std::io::Write;
+        assert!(enforce_minimum_pack_version(Some("4.4.0"), "4.4.0").is_ok());
+        assert!(enforce_minimum_pack_version(Some("4.4.0"), "4.5.0").is_ok());
+        assert!(enforce_minimum_pack_version(None, "1.0.0").is_ok());
+        let error = enforce_minimum_pack_version(Some("4.4.0"), "4.3.0").unwrap_err();
+        assert!(error.contains("откат"), "{error}");
+
+        let config = launcher_config().unwrap();
+        let manifest = r#"{"schema_version":1,"pack_id":"gorizont","pack_version":"4.4.0","minecraft_version":"1.21.1","loader":{"type":"neoforge","version":"266"}}"#;
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        writer.start_file("manifest.json", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(manifest.as_bytes()).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let parsed = pack_manifest_from_signed_bytes(&bytes, &config).unwrap();
+        assert_eq!(parsed.pack_version, "4.4.0");
+        let wrong = manifest.replace("\"gorizont\"", "\"other-pack\"");
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        writer.start_file("manifest.json", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(wrong.as_bytes()).unwrap();
+        let wrong_bytes = writer.finish().unwrap().into_inner();
+        assert!(pack_manifest_from_signed_bytes(&wrong_bytes, &config).is_err());
+    }
+
     /// Network test: the pack file list must be readable from the real release without downloading the pack.
     #[test]
     #[ignore]
